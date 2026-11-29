@@ -55,7 +55,19 @@ object Diag {
     /** 异常模式下保留的标签：补回失败、路由不可用、服务销毁、解析异常等 */
     private val ALWAYS_KEEP = setOf(
         "heal", "lock", "route", "shizuku", "keep", "bootrepair",
-        "guard", "tapagent", "alarm", "keepalive", "app", "boot"
+        "guard", "tapagent", "alarm", "keepalive", "app", "boot",
+        // ── 用户会反馈的核心功能，日志必须留着 ──
+        //
+        // 实测问题：Redmi 用户报告里「助手桥接开关: true、监听助手数: 40」，
+        // 但 diag.log 里一条 assist 都没有 —— 因为它不在白名单，
+        // 被「只记录异常」模式全过滤了。用户说"语音不管用"时，
+        // 我们连"有没有收到事件"都判断不了。
+        "assist",   // 语音助手桥接：命中/冷却/匹配
+        "shake",    // 摇一摇：触发/计数
+        "backtap",  // 背面敲击：触发/诊断
+        "voice",    // 语音识别
+        "diag",     // 打包诊断
+        "unlock"    // 解锁联动
     )
 
     /** 明确丢弃的噪音标签：纯装饰性、成功流水账 */

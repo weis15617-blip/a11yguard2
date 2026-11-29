@@ -1,8 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  点按代理的无障碍配置。
+
+  ══════════════════════════════════════════════════════════════
+  为什么订阅这么多事件类型
+  ══════════════════════════════════════════════════════════════
+
+  原来只订阅了 typeWindowStateChanged | typeWindowContentChanged。
+  实测发现这不够：
+
+    输入法打字 → typeViewTextChanged (16)  ← 原来收不到
+    列表滚动   → typeViewScrolled (4096)   ← 原来收不到
+    焦点移动   → typeViewFocused (8)       ← 原来收不到
+
+  系统语音助手（小布）的识别结果，有可能走其中任何一种。
+
+  TalkBack 等成熟无障碍应用都是订阅 TYPES_ALL_MASK，
+  我们这里列出需要的几类（不用 all，省电）。
+-->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewTextChanged|typeViewFocused|typeViewScrolled|typeViewSelected"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds|flagRequestFilterKeyEvents|flagRetrieveInteractiveWindows"
+    android:accessibilityFlags="flagReportViewIds|flagRequestFilterKeyEvents|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
     android:canRequestFilterKeyEvents="true"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"

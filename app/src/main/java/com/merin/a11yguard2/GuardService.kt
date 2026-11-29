@@ -20,6 +20,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 不做空转轮询；只有在“期望开启”且实际被关闭时才尝试一次修复。
  */
 class GuardService : Service() {
+    /**
+     * 崩溃循环已被拦截：本次进程不主动拉起任何保活。
+     * 用户手动打开 App 时（MainActivity.onCreate）会清零。
+     */
+    private var crashLoopBlocked = false
+
 
     private var observer: ContentObserver? = null
     private var tickScheduled = false
@@ -77,6 +83,22 @@ class GuardService : Service() {
             if (!wasClean && sameBoot && !killedByInstall && sp.getInt("stat_start", 1) > 1) {
                 AppSettings.bumpRestart(this)
                 Diag.log("fgs", "检测到被系统杀死后重启（同一开机周期），重启数 +1")
+
+                // ── 崩溃重启守卫（参照 GKD）──
+                //
+                // 没有守卫时，「崩溃 → 自动重启 → 又崩 → 又重启」
+                // 会变成死循环，几分钟耗尽电量、机身发烫。
+                //
+                // 规则：1 分钟内崩 3 次就停止自动重启，等用户主动打开。
+                val allowRestart = CrashRestartGuard.recordCrash(this)
+                if (!allowRestart) {
+                    crashLoopBlocked = true
+                    Diag.log(
+                        "crash",
+                        "1 分钟内已崩 3 次 → 停止自动重启。" +
+                            "请手动打开「无障碍守护」，或排查最近的改动。"
+                    )
+                }
             } else if (killedByInstall) {
                 Diag.log("fgs", "上次是本版本安装打断的，不计重启")
             }
@@ -100,6 +122,12 @@ class GuardService : Service() {
         if (TalkBackPlace.isOn(this)) {
             Thread { TalkBackPlace.reconcile(this, "fgs") }.start()
         }
+        // 崩溃循环被拦截时，跳过所有自动修复（等用户手动打开）
+        if (crashLoopBlocked) {
+            Diag.log("crash", "崩溃循环已拦截 → 本次跳过自动修复")
+            return START_NOT_STICKY
+        }
+
         when {
             boot -> {
                 healReason = "boot"

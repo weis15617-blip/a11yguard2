@@ -46,6 +46,31 @@ class ShakeWatcher(private val ctx: Context, private val onTrigger: () -> Unit) 
     private var sensor: Sensor? = null
     private var registered = false
 
+    // ── 陀螺仪（用于否决"转动手机"）──
+    private var gyroRegistered = false
+    private var gyroSensor: android.hardware.Sensor? = null
+    /** 最近一次角速度模长（rad/s）。0 表示无陀螺仪或未收到数据。 */
+    @Volatile
+    private var lastGyroMag = 0f
+    /** 最近一次角速度的时间戳（纳秒），用于丢弃过期数据。 */
+    @Volatile
+    private var lastGyroAt = 0L
+
+    // ── 日志降频状态 ──
+    //
+    // 实测问题：每采样打一行"计数 X/3 speed=N"，10Hz 就是每秒 10 行，
+    // 300 行的环形缓冲 30 秒就满，用户反馈时看到的全是噪音。
+    /** 上次记录过的计数，只有变化时才打日志。 */
+    private var lastLoggedCount = -1
+    /** 冷却是否已经记录过（避免冷却期间刷屏）。 */
+    private var coolingLogged = false
+    /** 最近一次记录摘要的时刻。 */
+    private var lastSummaryAt = 0L
+    /** 摘要周期内观察到的最大速度。 */
+    private var peakSpeedInWindow = 0.0
+    /** 摘要周期内触发次数。 */
+    private var triggersInWindow = 0
+
     private var vibMs = 35
 
     /** 计次过程中的弱震动时长；0 = 不震。 */
@@ -90,21 +115,53 @@ class ShakeWatcher(private val ctx: Context, private val onTrigger: () -> Unit) 
             Diag.log("shake", "skip start: target empty")
             return
         }
-        val s = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: run {
+        // ── 优先用线性加速度（参考 Apple CoreMotion）──
+        //
+        // TYPE_ACCELEROMETER      含重力，静止 ≈ 9.8 m/s²
+        // TYPE_LINEAR_ACCELERATION 系统已融合陀螺仪去重力，静止 ≈ 0
+        //
+        // iOS 的 CMDeviceMotion.userAcceleration 走的就是后者。
+        // 用它之后，"倾斜手机""放平"都不会产生虚假加速度。
+        val linear = sm?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        val raw = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
+        val s = linear ?: raw ?: run {
             Diag.log("shake", "skip start: no accelerometer")
             return
         }
+        ShakeLogic.mode = if (linear != null) ShakeLogic.Mode.LINEAR else ShakeLogic.Mode.RAW
         sensor = s
         registered = runCatching {
             sm?.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME) ?: false
         }.getOrDefault(false)
-        Diag.log("shake", "start registered=$registered name=${s.name} rate=GAME")
+
+        // ── 注册陀螺仪（用于否决"转动手机"）──
+        val g = sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        gyroSensor = g
+        gyroRegistered = if (g != null) {
+            runCatching {
+                sm?.registerListener(this, g, SensorManager.SENSOR_DELAY_GAME) ?: false
+            }.getOrDefault(false)
+        } else false
+        lastGyroMag = 0f
+        lastGyroAt = 0L
+
+        Diag.log(
+            "shake",
+            "start registered=$registered sensor=${s.name}" +
+                " mode=${ShakeLogic.mode}" +
+                " gyro=${if (gyroRegistered) "有" else "无"}" +
+                " 阈值=${forceThreshold}m/s² rate=GAME"
+        )
     }
 
     fun stop() {
         // 无论标志如何都尝试注销，避免服务重连时累积多个监听器
         runCatching { sm?.unregisterListener(this) }
         registered = false
+        gyroRegistered = false
+        lastGyroMag = 0f
+        lastGyroAt = 0L
         resetCounts()
         Diag.log("shake", "stop")
     }
@@ -116,18 +173,39 @@ class ShakeWatcher(private val ctx: Context, private val onTrigger: () -> Unit) 
     override fun onSensorChanged(event: SensorEvent?) {
         val e = event ?: return
         if (e.values.size < 3) return
+
+        // ── 陀螺仪事件：只记录角速度，不参与摇动判定 ──
+        //
+        // 角速度用于否决"转动手机看屏幕"这类动作 —— 它们会产生
+        // 线性加速度，但本质不是摇动（参考 Google TapNet 的 gating 思路）。
+        if (e.sensor?.type == Sensor.TYPE_GYROSCOPE) {
+            val gx = e.values[0]
+            val gy = e.values[1]
+            val gz = e.values[2]
+            lastGyroMag = kotlin.math.sqrt(gx * gx + gy * gy + gz * gz)
+            lastGyroAt = e.timestamp
+            return
+        }
+
         val x = e.values[0]
         val y = e.values[1]
         val z = e.values[2]
-        val now = SystemClock.elapsedRealtime()
 
-        // 新签名：直接传三轴原始值与纳秒时间戳（Square Seismic 用模长平方判定）
+        // 角速度超过 150ms 没更新就视为无效（陀螺仪可能已停），
+        // 否则拿几秒前的旧值去否决当前采样会误判。
+        val gyroMag = if (lastGyroAt > 0 && e.timestamp - lastGyroAt < 150_000_000L) {
+            lastGyroMag
+        } else {
+            0f
+        }
+
         val r = detector.step(
             timestampNs = e.timestamp,
             ax = x, ay = y, az = z,
             threshold = forceThreshold,
             needCount = needCount,
-            nowMs = System.currentTimeMillis()
+            nowMs = System.currentTimeMillis(),
+            gyroMag = gyroMag
         )
 
 
@@ -147,6 +225,9 @@ class ShakeWatcher(private val ctx: Context, private val onTrigger: () -> Unit) 
 
         when {
             r.triggered -> {
+                // 重置日志降频状态，下次摇动从头记录
+                coolingLogged = false
+                lastLoggedCount = -1
                 Diag.log("shake", "triggered speed=%.0f peak=%.0f hot=%.0f%%".format(r.speed, kotlin.math.sqrt(r.peakMagSq), r.hotRatio * 100))
                 // 成功震动受总开关控制（默认开）
                 if (AppSettings.vibOnSuccess(ctx)) {
@@ -161,7 +242,12 @@ class ShakeWatcher(private val ctx: Context, private val onTrigger: () -> Unit) 
                 onTrigger()
             }
             r.verdict == ShakeLogic.Verdict.COUNTING -> {
-                Diag.log("shake", "计数 %d/%d speed=%.0f".format(r.count, needCount, r.speed))
+                // 计数只在**变化**时打日志，不是每采样都打。
+                // 原来 10Hz 采样就是每秒 10 行，300 行缓冲 30 秒写满。
+                if (r.count != lastLoggedCount) {
+                    lastLoggedCount = r.count
+                    Diag.log("shake", "计数 %d/%d speed=%.0f".format(r.count, needCount, r.speed))
+                }
                 // 过程弱震：让用户能数出"还差几次"。
                 //
                 // 限流有两个条件，缺一不可：
@@ -182,7 +268,11 @@ class ShakeWatcher(private val ctx: Context, private val onTrigger: () -> Unit) 
                 }
             }
             r.verdict == ShakeLogic.Verdict.COOLDOWN ->
+                // 冷却期间每采样都打会刷屏，只记录进入冷却的第一次
+            if (!coolingLogged) {
+                coolingLogged = true
                 Diag.log("shake", "冷却中（上次触发 <${ShakeLogic.SHAKE_DURATION}ms）")
+            }
             else -> Unit
         }
     }

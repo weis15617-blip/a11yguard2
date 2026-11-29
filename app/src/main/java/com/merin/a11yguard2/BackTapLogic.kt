@@ -65,6 +65,53 @@ object BackTapLogic {
     /** 内部重采样间隔：2.5ms（源码 samplingIntervalNs = 2500000L）。 */
     const val RESAMPLE_INTERVAL_NS = 2_500_000L
 
+    // ══════════ Gating 条件（参考 Google TapNet）══════════
+    //
+    // TapNet 的管线是：先用启发式 gating 剔除明显不是敲击的动作，
+    // 再送进 CNN 做精细识别。我们没有 CNN，但 gating 这一层同样必要 ——
+    // 它能把"整机被撞""放桌上""甩手机"这些误触挡在判据之前。
+
+    /**
+     * G1：Z 轴主导性阈值。
+     *
+     * ── 为什么是 0.7 而不是 1.6 ──
+     *
+     * 最初的假设是「背面敲击是垂直冲击，Z 变化远大于 X/Y」，所以设了 1.6。
+     * 但实测（用户敲 16 次）**全部被这一道拦掉**：
+     *   配对=16 / 拒Z=10 / 敲击=0
+     *
+     * 原因是手持敲击时手机被手握着，反作用力让机身整体微动，
+     * X/Y 轴也有明显的冲击响应。实测 Δz/Δxy 通常 0.8-1.5。
+     *
+     * 改成 0.7 之后：允许 XY 变化略大于 Z，但仍能挡住
+     * 「完全横向推动」（那种情况下 XY 会是 Z 的 3-5 倍）。
+     */
+    const val GATE_Z_DOMINANCE = 0.7f
+
+    /**
+     * G2：陀螺仪否决阈值（弧度/秒）。
+     *
+     * ── 为什么是 6.0 而不是 2.5 ──
+     *
+     * 2.5 rad/s（约 143°/s）太低了：人手敲击时的自然微动就会超过，
+     * 实测拦掉了 6 次真实敲击。
+     *
+     * 6.0 rad/s（约 344°/s）才对应「明显甩手机/翻转」这个量级。
+     * Google TapNet 的 gating 主要用 Z 轴信号，陀螺仪只做辅助 ——
+     * 不应该当硬门槛。
+     */
+    const val GATE_GYRO_MAX_RAD_S = 6.0f
+
+    /**
+     * G3：峰值陡峭度（hpKey 的最小绝对值）。
+     *
+     * 敲击是几十毫秒内的冲击，滤波后的 hpKey 会有明显尖峰。
+     * 缓慢按压、放在桌上时 hpKey 很平缓。
+     *
+     * 这个值比峰值检测的 minNoise 高，作为额外的强度门槛。
+     */
+    const val GATE_MIN_PEAK = 0.004f
+
     /** 加速度低通 para（源码 _lowpassAcc.setPara(1f)）。1.0 = 不滤。 */
     const val ACC_LOWPASS_PARA = 1.0f
 
@@ -109,7 +156,22 @@ object BackTapLogic {
     const val MIN_TAP_GAP_NS = 100_000_000L
 
     /** 双击最大间隔 500ms（源码 mMaxTimeGapNs = 500000000L）。 */
+    /**
+     * 两次敲击的默认间隔上限（纳秒）。
+     *
+     * 运行时实际值来自 [gapMaxNs]（可由用户在设置里改）。
+     * 这个常量只作为默认值。
+     */
     const val MAX_TAP_GAP_NS = 500_000_000L
+
+    /**
+     * 运行时生效的间隔上限（纳秒）。
+     *
+     * 由 BackTapRuntime.reload() 从 AppSettings.backTapGapMaxMs() 同步过来。
+     * 默认 500ms。
+     */
+    @Volatile
+    var gapMaxNs: Long = MAX_TAP_GAP_NS
 
     /** 触发后节流 500ms（源码 GestureController.isThrottled）。 */
     const val THROTTLE_MS = 500L
@@ -339,6 +401,40 @@ object BackTapLogic {
         /** 触发后的节流。 */
         private var lastTriggerAt = 0L
 
+        // ══════════ 节奏测量模式 ══════════
+        //
+        // 用户点"测量我的节奏"后进入这个模式：
+        // 只记录每次敲击的时刻，算出真实间隔，不做任何触发动作。
+        // 测完后把中位数舍入到最近的档位推荐给用户。
+
+        /** 是否处于测量模式。 */
+        @Volatile
+        var measuring = false
+
+        /** 测量模式采集到的敲击时刻（毫秒）。 */
+        private val measureTaps = ArrayList<Long>()
+
+        /** 当前已测量的敲击次数（UI 轮询用）。 */
+        fun measureTapsCount(): Int = measureTaps.size
+
+        /** 测量到的间隔（毫秒），供 UI 读取。 */
+        val measuredIntervals: List<Long>
+            get() = measureTaps.zipWithNext { a, b -> b - a }.filter { it in 60..1200 }
+
+        /** 开始测量。 */
+        fun startMeasure() {
+            measuring = true
+            measureTaps.clear()
+        }
+
+        /** 结束测量，返回采集到的间隔列表。 */
+        fun stopMeasure(): List<Long> {
+            measuring = false
+            val r = measuredIntervals
+            measureTaps.clear()
+            return r
+        }
+
         /** 诊断计数。 */
         var totalSamples = 0L
             private set
@@ -374,6 +470,24 @@ object BackTapLogic {
         /** 诊断：正负峰配对成功的次数。 */
         var pairedCount = 0
             private set
+
+        /** 诊断：被 G1（Z 轴不主导）否决的次数。 */
+        var gateZRejected = 0
+            private set
+
+        /** 诊断：被 G2（陀螺仪）否决的次数。 */
+        var gateGyroRejected = 0
+            private set
+
+        /** 诊断：被 G3（峰值太弱）否决的次数。 */
+        var gateWeakRejected = 0
+            private set
+
+        /** 最近一次采样的 X/Y 变化量（诊断）。 */
+        private var lastAx = 0f
+        private var lastAy = 0f
+        private var prevAx = 0f
+        private var prevAy = 0f
 
         private var gyroAvailable = false
 
@@ -420,6 +534,10 @@ object BackTapLogic {
          */
         fun feed(timestampNs: Long, ax: Float, ay: Float, az: Float, gyroMag: Float = 0f): TapEvent? {
             totalSamples++
+            prevAx = lastAx
+            prevAy = lastAy
+            lastAx = ax
+            lastAy = ay
 
             // 首次采样：建立基准
             if (syncTime == 0L) {
@@ -485,6 +603,37 @@ object BackTapLogic {
                     // 负峰在主峰之后 1~3 格：这是背面敲击"先正后负、紧密相邻"的特征
                     if (negId in 1..3) {
                         pairedCount++
+
+                        // ── 三道 Gating（参考 TapNet）──
+                        //
+                        // 峰值配对成功只说明"波形像敲击"，还要确认
+                        // 这不是整机被撞、甩动、或缓慢按压。
+
+                        // G1: Z 轴主导性 —— 敲击是垂直冲击，XY 变化应远小于 Z
+                        val dzAbs = kotlin.math.abs(z - GRAVITY)
+                        val dxy = kotlin.math.sqrt(
+                            (ax - prevAx) * (ax - prevAx) + (ay - prevAy) * (ay - prevAy)
+                        )
+                        if (dzAbs < dxy * GATE_Z_DOMINANCE) {
+                            gateZRejected++
+                            if (produced > 64) break
+                            continue
+                        }
+
+                        // G2: 陀螺仪否决 —— 敲击不会让手机转动
+                        if (gyroMag > GATE_GYRO_MAX_RAD_S) {
+                            gateGyroRejected++
+                            if (produced > 64) break
+                            continue
+                        }
+
+                        // G3: 峰值陡峭度 —— 敲击是冲击，信号必须足够尖
+                        if (kotlin.math.abs(hpKey) < GATE_MIN_PEAK) {
+                            gateWeakRejected++
+                            if (produced > 64) break
+                            continue
+                        }
+
                         return onBackTapDetected(timestampNs, hpKey)
                     }
                 }
@@ -506,8 +655,28 @@ object BackTapLogic {
         private fun onBackTapDetected(timestampNs: Long, peak: Float): TapEvent? {
             totalTaps++
 
-            // 节流：触发后 500ms 内不再响应（原版 GestureController）
             val nowMs = timestampNs / 1_000_000L
+
+            // ── 测量模式：只记录时刻，绝不触发 ──
+            //
+            // 用户点"测量我的节奏"后，每次敲击都记下来，
+            // 用它算真实间隔，然后推荐档位。
+            // 这个模式下不改任何状态、不执行动作。
+            if (measuring) {
+                // 与上一次记录间隔 < 80ms 视为同一下的抖动，不重复记
+                val last = measureTaps.lastOrNull()
+                if (last == null || nowMs - last >= 80) {
+                    measureTaps.add(nowMs)
+                }
+                return TapEvent(
+                    accepted = true, triggered = false,
+                    taps = measureTaps.size, need = 99,
+                    peak = peak, confidence = 0f,
+                    reason = "测量中（已敲 ${measureTaps.size} 次）"
+                )
+            }
+
+            // 节流：触发后 500ms 内不再响应（原版 GestureController）
             if (lastTriggerAt > 0 && nowMs - lastTriggerAt < THROTTLE_MS) {
                 return TapEvent(false, false, 0, needTaps, peak, 0f, "节流中")
             }
@@ -519,7 +688,7 @@ object BackTapLogic {
             }
 
             // 太远：上一次作废，这次当第一下
-            if (lastBackTapNs > 0 && timestampNs - lastBackTapNs > MAX_TAP_GAP_NS) {
+            if (lastBackTapNs > 0 && timestampNs - lastBackTapNs > gapMaxNs) {
                 comboTs.clear()
             }
 
@@ -558,7 +727,7 @@ object BackTapLogic {
             if (comboTs.isEmpty()) return null
             val last = comboTs.last()
             // 还没到最大间隔，继续等
-            if (nowNs - last < MAX_TAP_GAP_NS) return null
+            if (nowNs - last < gapMaxNs) return null
 
             val count = comboTs.size
             comboTs.clear()

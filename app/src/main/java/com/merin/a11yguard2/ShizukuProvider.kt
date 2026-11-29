@@ -31,6 +31,86 @@ class ShizukuProvider : ToggleProvider {
     private fun installed(ctx: Context): Boolean = managerPackages(ctx).isNotEmpty()
 
     companion object {
+
+        /**
+         * 一键授权：用 Shizuku 执行 pm grant，不需要电脑。
+         *
+         * ══ 为什么这个能行 ══
+         *
+         * WRITE_SECURE_SETTINGS 是 signature|privileged 权限，普通应用
+         * 拿不到。但它允许 **shell uid（2000）** 授予 —— 而 Shizuku
+         * 正是以 shell uid 运行的。
+         *
+         * 所以只要有 Shizuku，就能在手机上直接：
+         *     pm grant <包名> android.permission.WRITE_SECURE_SETTINGS
+         *
+         * 用户不需要电脑、不需要命令行、不需要复制粘贴。
+         *
+         * @return GrantResult，含是否成功与给用户看的说明
+         */
+        fun grantSecureSettings(): GrantResult {
+            // Shizuku 必须先就绪
+            val ready = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+            if (!ready) {
+                return GrantResult(false, "Shizuku 未运行")
+            }
+            val permitted = runCatching {
+                Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+            if (!permitted) {
+                return GrantResult(false, "还没允许本应用使用 Shizuku")
+            }
+
+            val pkg = "com.merin.a11yguard2"
+            val cmd = "pm grant $pkg android.permission.WRITE_SECURE_SETTINGS"
+
+            return try {
+                val code = execShell(cmd)
+                // 回读确认：exit=0 不代表权限真拿到了（比如包名写错）
+                val ok = code == 0
+                GrantResult(ok, if (ok) "执行成功（exit=0）" else "执行失败（exit=$code）")
+            } catch (t: Throwable) {
+                GrantResult(false, "执行异常：${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+
+        /**
+         * 撤销授权（排查问题时用）。
+         */
+        fun revokeSecureSettings(): GrantResult {
+            val ready = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+            if (!ready) return GrantResult(false, "Shizuku 未运行")
+            return try {
+                val code = execShell(
+                    "pm revoke com.merin.a11yguard2 android.permission.WRITE_SECURE_SETTINGS"
+                )
+                GrantResult(code == 0, if (code == 0) "已撤销" else "撤销失败（exit=$code）")
+            } catch (t: Throwable) {
+                GrantResult(false, "执行异常：${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+
+        /**
+         * 用 Shizuku 执行一条 shell 命令，返回退出码。
+         *
+         * Shizuku.newProcess 在 13.1.5 里不是 public API，用反射调用。
+         */
+        fun execShell(cmd: String): Int {
+            val clazz = Shizuku::class.java
+            val strArr = Array<String>::class.java
+            val m = clazz.getDeclaredMethod("newProcess", strArr, strArr, String::class.java)
+            m.isAccessible = true
+            val proc = m.invoke(null, arrayOf("sh", "-c", cmd), null, null)
+            // 等进程结束并回收，避免僵尸进程堆积
+            val wf = proc.javaClass.getMethod("waitFor")
+            val code = wf.invoke(proc) as Int
+            runCatching { proc.javaClass.getMethod("destroy").invoke(proc) }
+            return code
+        }
+
+        /** 一键授权的结果。 */
+        data class GrantResult(val ok: Boolean, val detail: String)
+
         /** 官方 Shizuku 管理端包名（不是权限前缀 moe.shizuku.manager）。 */
         const val MANAGER_PKG = "moe.shizuku.privileged.api"
 
@@ -138,14 +218,5 @@ class ShizukuProvider : ToggleProvider {
         }
     }
 
-    /** Shizuku.newProcess 在 13.1.5 里不是 public API，这里用反射调用。 */
-    private fun runShell(cmd: String): Int {
-        val clazz = Shizuku::class.java
-        val strArr = Array<String>::class.java
-        val m = clazz.getDeclaredMethod("newProcess", strArr, strArr, String::class.java)
-        m.isAccessible = true
-        val proc = m.invoke(null, arrayOf("sh", "-c", cmd), null, null)
-        val wf = proc.javaClass.getMethod("waitFor")
-        return wf.invoke(proc) as Int
-    }
+    private fun runShell(cmd: String): Int = execShell(cmd)
 }

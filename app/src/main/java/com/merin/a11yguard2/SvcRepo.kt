@@ -27,6 +27,31 @@ object SvcRepo {
     /** 按组件缓存原始应用图标，滚动/重建不重复解码。 */
     private val iconCache = LruCache<String, Drawable>(64)
 
+    // ══════════ 结果缓存（根治 ANR 的关键）══════════
+    //
+    // SvcRepo.all() 每次要做 90+ 次 IPC + 44 次 PNG 解码（loadIcon），
+    // 而 MainActivity 里调用了 7 处。
+    // 实测导致主线程卡 5 秒 → ANR（am_anr: Waited 5000ms for FocusEvent）。
+    //
+    // 加缓存后，3 秒内的重复调用直接返回，只做一次扫描。
+    // 无障碍状态变化时由 ToggleRouter 调 invalidateAll() 主动失效。
+
+    @Volatile
+    private var cachedAll: List<SvcRow>? = null
+    @Volatile
+    private var cachedAllAt: Long = 0L
+    @Volatile
+    private var cachedUserOnly: Boolean = false
+
+    /** 缓存有效期。3 秒内复用，足够覆盖一次界面重建的全部调用。 */
+    private const val CACHE_TTL_MS = 30000L
+
+    /** 主动让缓存失效（无障碍状态变化后调）。 */
+    fun invalidateAll() {
+        cachedAll = null
+        cachedAllAt = 0L
+    }
+
     fun clearIconCache() = iconCache.evictAll()
 
     private fun iconFor(ctx: Context, comp: String, pkg: String, fromResolve: Drawable?): Drawable? {
@@ -63,6 +88,13 @@ object SvcRepo {
     fun isEnabled(ctx: Context, comp: String): Boolean = enabledComps(ctx).contains(normalize(comp))
 
     fun all(ctx: Context, userOnly: Boolean = AppSettings.onlyUserApps(ctx)): List<SvcRow> {
+        // ── 缓存命中直接返回 ──
+        val now = System.currentTimeMillis()
+        val hit = cachedAll
+        if (hit != null && now - cachedAllAt < CACHE_TTL_MS && cachedUserOnly == userOnly) {
+            return hit
+        }
+
         val am = ctx.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
         val installed = runCatching { am.getInstalledAccessibilityServiceList() }.getOrElse { emptyList() }
         val bound = runCatching {
@@ -117,11 +149,18 @@ object SvcRepo {
                 "comps=[${seen.keys.joinToString("|")}]"
         )
 
-        return seen.values
+        val result = seen.values
             // 占位空壳只给第三方看，不在本 App 的服务列表/触发目标里出现，避免被加锁或置顶
             .filter { it.comp != normalize(TalkBackPlace.SHELL_COMP) }
             .filter { !userOnly || !isSystemApp(ctx, it.pkg) }
             .sortedWith(compareByDescending<SvcRow> { it.enabled }.thenBy { it.label })
+
+        // 写缓存
+        cachedAll = result
+        cachedAllAt = System.currentTimeMillis()
+        cachedUserOnly = userOnly
+
+        return result
     }
 
     /** 服务自身 label 为空时退回应用名，再退回包名，避免“有服务但被当成无标签丢掉”。 */

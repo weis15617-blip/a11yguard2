@@ -8,6 +8,7 @@
       除此之外应用不联网：不上传设备信息、不使用统计 SDK。
     -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!--
       内置更新需要它：下载完 APK 后通过系统安装器打开。
       缺了它系统会在 Intent 阶段直接拒绝（表现为"点了没反应"或"无法安装"）。
@@ -15,6 +16,8 @@
     -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- 普通安装拿不到，需用户用一次 adb shell pm grant 授予；授权后随包持久化，重启仍有效 -->
     <uses-permission
         android:name="android.permission.WRITE_SECURE_SETTINGS"
@@ -182,6 +185,10 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+            <receiver
+            android:name=".PairingReplyReceiver"
+            android:exported="false" />
 
     </application>
 </manifest>

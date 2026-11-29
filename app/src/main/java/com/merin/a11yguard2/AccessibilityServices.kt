@@ -163,7 +163,275 @@ class TapAgentService : AccessibilityService() {
     private var downRapid = 0
     private var downRapidFirst = 0L
 
+    // ══════════════════════════════════════════════════════════════
+    // 主动轮询（关键修复）
+    //
+    // 实测：小布助手不发无障碍事件，只能主动读屏。
+    // 但也不能一直轮询（耗电 + 误触发），所以：
+    //   · 用 WINDOW_STATE_CHANGED 检测前台变化
+    //   · 前台是助手包 → 启动轮询
+    //   · 前台不是 → 停止轮询
+    // ══════════════════════════════════════════════════════════════
+
+    // ══════════════════════════════════════════════════════════════
+    // 主动轮询（在独立后台线程，绝不在主线程）
+    //
+    // ══ 踩过的大坑：ANR ══
+    //
+    // 最初我把轮询挂在主线程 Handler 上，间隔 700ms。
+    // 结果连续产生 3 个 ANR（09:12 / 09:21 / 09:36），系统弹「停止运行」。
+    //
+    // 原因：无障碍节点访问是**跨进程 binder 调用**，
+    //      getChild() 每一次都是 IPC。
+    //      深度 16 × 多子节点 × 3 窗口 × 每 700ms = 巨量 IPC，
+    //      全在主线程 → 主线程阻塞 → ANR。
+    //
+    // 修法：
+    //   · 独立 HandlerThread（后台线程）
+    //   · 间隔放宽到 1200ms
+    //   · 深度降到 10
+    //   · 单次超过 250ms 就跳过下一轮（保护）
+    // ══════════════════════════════════════════════════════════════
+
+    /** 轮询间隔。1200ms 是折中：够快能抓到文字，又不会 IPC 过密。 */
+    private val POLL_INTERVAL_MS = 1200L
+
+    /** 单次遍历的耗时上限，超过就跳过下一轮。 */
+    private val POLL_TIME_LIMIT_MS = 250L
+
+    /** 当前是否在轮询。 */
+    @Volatile
+    private var polling = false
+
+    /**
+     * 最后一次收到「助手包事件」的时间。
+     *
+     * 用途：判断要不要继续轮询。
+     * 只要 8 秒内收到过助手事件就保持轮询，
+     * 这样其他 App 的事件不会把轮询打断。
+     */
+    @Volatile
+    private var lastAssistantEventAt = 0L
+
+    /** 助手事件的有效期：8 秒内没新事件就停轮询。 */
+    private val ASSISTANT_EVENT_TTL_MS = 8000L
+
+        /** 当前前台包名（用于判断要不要轮询）。 */
+    @Volatile
+    private var foregroundPkg = ""
+
+    /** 后台线程（专用于轮询，不占用主线程）。 */
+    // ══════════ 事件处理线程（ANR 修复的核心）══════════
+    //
+    // onAccessibilityEvent 在主线程，绝不能在那里遍历节点树
+    // （每次 150+ 次 IPC，事件每秒几十个 → 主线程占满 → ANR）。
+    // 所有真正的处理都丢到这个线程。
+
+    private var eventThread: android.os.HandlerThread? = null
+    private var eventHandler: android.os.Handler? = null
+
+    /** 每个包上次处理事件的时间（去重用）。同一包 300ms 内只处理一次。 */
+    private val lastEventProcAt = HashMap<String, Long>()
+
+    /** 服务是否还活着（后台任务里检查，避免用已销毁的 service）。 */
+    @Volatile
+    private var isServiceAlive = false
+
+        private var pollThread: android.os.HandlerThread? = null
+    private var pollHandler: android.os.Handler? = null
+
+    /** 上一次轮询耗时（用于自适应跳过）。 */
+    private var lastPollCostMs = 0L
+
+    /** 轮询任务。 */
+    private val pollTask = object : Runnable {
+        override fun run() {
+            if (!polling) return
+            val t0 = System.currentTimeMillis()
+            try {
+                // 上一轮太慢 → 跳过这轮，避免堆积
+                if (lastPollCostMs > POLL_TIME_LIMIT_MS) {
+                    Diag.log("assist", "轮询跳过（上轮 ${lastPollCostMs}ms 超限）")
+                } else {
+                    val enabled = AppSettings.assistantBridgeOn(this@TapAgentService)
+                    if (enabled) {
+                        val pkgs = AppSettings.assistantPkgs(this@TapAgentService)
+                        val fp = foregroundPkg
+                        // 排除自己：我们自己的界面写着"无障碍守护"，会命中"守护"
+                            val isSelf = fp == packageName || fp.startsWith(packageName + ".")
+                            val isAssistant = !isSelf &&
+                                pkgs.any { fp == it || fp.startsWith(it + ".") }
+                        if (isAssistant) {
+                            val text = dumpAllText(fast = true)
+                            if (text.isNotEmpty()) {
+                                AssistantBridge.fireText(text, fp) { kw, action ->
+                                    Diag.log("assist", "轮询命中「$kw」→ $action")
+                                    Triggers.runAction(this@TapAgentService, action, "assist")
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Diag.log("assist", "轮询异常 ${t.javaClass.simpleName}")
+            }
+            lastPollCostMs = System.currentTimeMillis() - t0
+            if (polling) {
+                // 助手事件过期 → 自行停止（避免一直耗电）
+                val age = System.currentTimeMillis() - lastAssistantEventAt
+                if (lastAssistantEventAt > 0 && age > ASSISTANT_EVENT_TTL_MS) {
+                    stopPolling()
+                    return
+                }
+                pollHandler?.postDelayed(this, POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    /** 轮询计数，用于限流诊断日志。 */
+    private var pollCount = 0
+
+    /**
+     * 读所有窗口的文字（轮询和事件共用）。
+     *
+     * 带诊断：每 5 次记录一次「窗口数 / 字符数」，
+     * 用于判断是拿不到窗口，还是拿到窗口但没文字。
+     */
+    private fun dumpAllText(fast: Boolean = false): String {
+        val sb = StringBuilder()
+        var winCount = 0
+        var rootOk = 0
+        var activeOk = false
+
+        runCatching {
+            val active = rootInActiveWindow
+            if (active != null) {
+                try {
+                    activeOk = true
+                    val s = AssistantBridge.collectText(active, maxDepth = if (fast) 10 else 14)
+                    if (s.isNotEmpty()) sb.append(s).append(' ')
+                } finally {
+                    runCatching { active.recycle() }
+                }
+            }
+        }
+        runCatching {
+            val ws = windows
+            if (ws != null) {
+                winCount = ws.size
+                ws.forEach { w ->
+                    // 窗口根节点同样是系统资源，用完 recycle
+                    val r = runCatching { w.root }.getOrNull()
+                    if (r != null) {
+                        try {
+                            rootOk++
+                            val s = AssistantBridge.collectText(r, maxDepth = if (fast) 10 else 14)
+                            if (s.isNotEmpty() && !sb.contains(s)) {
+                                sb.append(s).append(' ')
+                            }
+                        } finally {
+                            runCatching { r.recycle() }
+                        }
+                    }
+                }
+            }
+        }
+
+        val text = sb.toString().trim()
+
+        // 每 10 次记一次，带上实际文字（截 200 字），方便排查读到了什么
+        pollCount++
+        if (pollCount % 10 == 0) {
+            Diag.log(
+                "assist",
+                "轮询#$pollCount 字符=${text.length} 内容=[${text.take(200)}]"
+            )
+        }
+
+        return text
+    }
+
+    /**
+     * 开始轮询（幂等）。
+     *
+     * 在独立后台线程跑 —— 绝不能放主线程，否则无障碍节点的跨进程调用
+     * 会把主线程堵死，产生 ANR（实测踩过 3 次）。
+     */
+    /**
+     * 主动轮询 —— 已禁用。
+     *
+     * ══ 为什么禁用 ══
+     *
+     * 加入轮询后 ANR 从 09:16 持续到 11:28，每 5-10 分钟一次，
+     * 两个无障碍服务都崩了（Crashed services）。
+     *
+     * 根因：无障碍节点树遍历是跨进程 binder 调用，
+     * 读所有窗口一次 = 150+ 次 IPC，每 1.2 秒一次 = 每秒 125 次。
+     * 而 AccessibilityService 的回调在同一线程串行处理，
+     * IPC 排队 → 回调积压 → ANR。
+     *
+     * 即使在后台线程也无效：无障碍框架内部有全局锁，
+     * 后台 IPC 会阻塞主线程的事件分发。
+     *
+     * 所以彻底关掉。回归纯事件驱动 —— 只处理真正到达的事件，
+     * 不主动遍历树。
+     */
+    private fun startPolling() {
+        // 空实现：轮询已禁用，保留调用点避免大改
+        return
+    }
+
+    /** 被禁用的轮询实现（保留备查，不再调用）。 */
+    @Suppress("unused")
+    private fun startPollingLegacy() {
+        if (polling) return
+        polling = true
+
+        // 懒创建后台线程
+        if (pollThread == null) {
+            pollThread = android.os.HandlerThread("a11y-poll").apply {
+                priority = android.os.Process.THREAD_PRIORITY_BACKGROUND
+                start()
+            }
+            pollHandler = android.os.Handler(pollThread!!.looper)
+        }
+
+        Diag.log("assist", "开始轮询（前台=$foregroundPkg，后台线程）")
+        pollHandler?.removeCallbacks(pollTask)
+        pollHandler?.postDelayed(pollTask, POLL_INTERVAL_MS)
+    }
+
+    /** 停止轮询。 */
+    private fun stopPolling() {
+        if (!polling) return
+        polling = false
+        pollHandler?.removeCallbacks(pollTask)
+        Diag.log("assist", "停止轮询")
+    }
+
+    /** 彻底销毁线程（onDestroy 时调）。 */
+    private fun destroyPollThread() {
+        stopPolling()
+        pollThread?.quitSafely()
+        pollThread = null
+        pollHandler = null
+    }
+
+        /** 诊断：每个包名上次记录事件的时间，用于限流。 */
+    private val diagPkgAt = HashMap<String, Long>()
+
     override fun onServiceConnected() {
+        // 启动事件处理线程
+        isServiceAlive = true
+        if (eventThread == null) {
+            eventThread = android.os.HandlerThread("a11y-event").apply {
+                priority = android.os.Process.THREAD_PRIORITY_BACKGROUND
+                start()
+            }
+            eventHandler = android.os.Handler(eventThread!!.looper)
+            Diag.log("assist", "事件线程启动")
+        }
+
         super.onServiceConnected()
         Diag.init(this)
         instance = this
@@ -461,58 +729,192 @@ class TapAgentService : AccessibilityService() {
      * （读屏会拦截 ACTION_CLICK，必须模拟真实触摸）。
      */
     fun dismissA11yConfirm() {
-        // 只点这些包名的窗口：系统 UI 或厂商安全中心
         val sysPkgs = listOf(
             "android", "com.android.systemui", "com.android.settings",
             "com.oplus.safecenter", "com.oplus.security", "com.coloros.safecenter",
             "com.miui.securitycenter", "com.huawei.systemmanager",
-            "com.vivo.permissionmanager", "com.samsung.android.lool"
+            "com.vivo.permissionmanager", "com.samsung.android.lool",
+            "com.hihonor.systemmanager"
         )
-        // 弹窗按钮文案（很短，2~6 字）
         val okTexts = listOf(
             "保持开启", "保持启用", "保持打开", "保留", "继续",
             "允许", "确定", "同意", "开启",
             "Allow", "OK", "Keep on", "Enable", "Continue"
         )
-        val dangerTexts = listOf("关闭无障碍", "停用", "禁用", "Turn off", "Disable")
 
-        repeat(10) {
-            val r = runCatching { rootInActiveWindow }.getOrNull()
-            if (r == null) {
-                android.os.SystemClock.sleep(250)
-                return@repeat
-            }
+        Diag.log("guard", "开始查找权限弹窗")
 
-            // ── 关键：必须是系统窗口 ──
+        repeat(12) {
+            // ── 关键改动：遍历所有窗口，不只 rootInActiveWindow ──
             //
-            // 不加这个校验时，rootInActiveWindow 常常是我们自己的 MainActivity，
-            // 界面上"无障碍守护 已开启"含"开启"二字就会被误点（实测踩过）。
-            val rPkg = r.packageName?.toString().orEmpty()
-            val isSystem = sysPkgs.any { rPkg == it || rPkg.startsWith(it + ".") }
-            if (!isSystem) {
-                // 不是系统弹窗，直接放弃，绝不乱点
-                return
-            }
-
-            val target = okTexts.firstNotNullOfOrNull { txt ->
-                bfsNode(r) { n ->
-                    val t = n.text?.toString().orEmpty().trim()
-                    // 精确匹配 + 文案要短（按钮不会是一整句话）
-                    t == txt && t.length <= 8
+            // rootInActiveWindow 常常返回我们自己 App 的窗口，
+            // 导致包名校验直接失败、永远点不到弹窗（实测踩过）。
+            val allRoots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+            runCatching { rootInActiveWindow }?.getOrNull()?.let { allRoots.add(it) }
+            runCatching {
+                windows?.forEach { w ->
+                    runCatching { w.root }.getOrNull()?.let { allRoots.add(it) }
                 }
             }
 
-            if (target != null && clickNodeSmart(target)) {
-                Diag.log("guard", "自动确认权限弹窗 ok=${target.text} pkg=$rPkg")
-                android.os.SystemClock.sleep(300)
-                return
+            for (root in allRoots) {
+                val pkg = root.packageName?.toString().orEmpty()
+                val isSystem = sysPkgs.any { pkg == it || pkg.startsWith(it + ".") }
+                if (!isSystem) continue
+
+                val target = okTexts.firstNotNullOfOrNull { txt ->
+                    bfsNode(root) { n ->
+                        val s = n.text?.toString().orEmpty().trim()
+                        s == txt && s.length <= 8
+                    }
+                } ?: continue
+
+                if (clickNodeSmart(target)) {
+                    Diag.log("guard", "✓ 自动确认权限弹窗 ok=${target.text} pkg=$pkg")
+                    android.os.SystemClock.sleep(400)
+                    return
+                }
             }
+
             android.os.SystemClock.sleep(250)
         }
-        // 没找到弹窗是正常情况（大多数时候本来就不弹），不写日志
+        Diag.log("guard", "未找到权限弹窗（多数情况本来就不弹）")
     }
 
-    /** 广度优先找节点。 */
+    /**
+     * 扫描当前屏幕上所有「有文字的节点」的 viewId。
+     *
+     * 用途：找出语音助手把识别结果放在哪个 viewId 里。
+     * 知道 viewId 后就能用 findAccessibilityNodeInfosByViewId 精确定位，
+     * 不再遍历整棵树（这是 VoiceTrigger 的做法，也是避免 ANR 的关键）。
+     */
+    fun dumpViewIds(): String {
+        val sb = StringBuilder()
+        val seen = LinkedHashSet<String>()
+
+        fun walk(node: android.view.accessibility.AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 20) return
+            runCatching {
+                val id = node.viewIdResourceName.orEmpty()
+                val txt = node.text?.toString()?.trim().orEmpty()
+                if (id.isNotEmpty() && txt.isNotEmpty()) {
+                    val key = "$id|$txt"
+                    if (seen.add(key)) {
+                        sb.append(id.substringAfter(":id/")).append("  ->  ")
+                            .append(txt.take(40)).append(System.lineSeparator())
+                    }
+                }
+            }
+            runCatching {
+                for (i in 0 until node.childCount) {
+                    val c = runCatching { node.getChild(i) }.getOrNull()
+                    if (c != null) {
+                        try {
+                            walk(c, depth + 1)
+                        } finally {
+                            runCatching { c.recycle() }
+                        }
+                    }
+                }
+            }
+        }
+
+        runCatching { walk(rootInActiveWindow, 0) }
+        runCatching {
+            windows?.forEach { w ->
+                val r = runCatching { w.root }.getOrNull()
+                if (r != null) {
+                    try {
+                        walk(r, 0)
+                    } finally {
+                        runCatching { r.recycle() }
+                    }
+                }
+            }
+        }
+
+        return sb.toString().trim().ifEmpty {
+            "（没有找到带 viewId 的文字节点）\n\n" +
+                "可能原因：\n" +
+                "· 当前界面没有文字\n" +
+                "· 该 App 的节点没有 viewId"
+        }
+    }
+
+        /**
+     * 导出当前屏幕上所有能读到的文字（供诊断页显示）。
+     *
+     * 这是判断「无障碍到底能读到什么」的唯一可靠方法：
+     * 用户对着某个 App 说话，看这里有没有出现文字。
+     */
+    fun dumpScreenText(): String {
+        val sb = StringBuilder()
+
+        fun addRoot(tag: String, root: android.view.accessibility.AccessibilityNodeInfo?) {
+            if (root == null) return
+            val pkg = root.packageName?.toString().orEmpty()
+            val txt = runCatching { AssistantBridge.collectText(root) }.getOrDefault("")
+            if (txt.isNotBlank()) {
+                sb.append("[$tag $pkg] ").append(txt.take(300)).append('\n')
+            }
+        }
+
+        runCatching { addRoot("活动窗口", rootInActiveWindow) }
+        runCatching {
+            windows?.forEachIndexed { i, w ->
+                runCatching { addRoot("窗口$i", w.root) }
+            }
+        }
+
+        return sb.toString().trim().ifEmpty {
+            "（读不到任何文字）\n\n" +
+                "当前活动窗口可能是不可见的浮层，或者内容是图片/画布。"
+        }
+    }
+
+        /**
+     * 在系统设置页里找一个文字匹配的条目并点它。
+     *
+     * 用于自动化「开发者选项 → 无线调试 → 使用配对码配对设备」这条路径，
+     * 因为这台 OPPO 设备没有可用 intent 直接跳到无线调试页。
+     *
+     * @param texts 候选文字（按优先级）
+     * @param timeoutMs 最多等多久（页面加载需要时间）
+     * @return 是否点到了
+     */
+    fun clickSettingEntry(texts: List<String>, timeoutMs: Long = 6000): Boolean {
+        val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+            runCatching { rootInActiveWindow }?.getOrNull()?.let { roots.add(it) }
+            runCatching {
+                windows?.forEach { w -> runCatching { w.root }.getOrNull()?.let { roots.add(it) } }
+            }
+
+            for (root in roots) {
+                val pkg = root.packageName?.toString().orEmpty()
+                // 只在系统设置里操作，别在别的 App 里乱点
+                if (!pkg.contains("settings")) continue
+
+                for (want in texts) {
+                    val node = bfsNode(root) { n ->
+                        val s = n.text?.toString().orEmpty().trim()
+                        s == want || (s.startsWith(want) && s.length <= want.length + 12)
+                    }
+                    if (node != null && clickNodeSmart(node)) {
+                        Diag.log("grant", "✓ 点击设置项「${node.text}」")
+                        android.os.SystemClock.sleep(600)
+                        return true
+                    }
+                }
+            }
+            android.os.SystemClock.sleep(400)
+        }
+        Diag.log("grant", "未找到设置项 ${texts.joinToString("/")}")
+        return false
+    }
+
+                /** 广度优先找节点。 */
     private fun bfsNode(
         root: android.view.accessibility.AccessibilityNodeInfo,
         predicate: (android.view.accessibility.AccessibilityNodeInfo) -> Boolean
@@ -577,30 +979,126 @@ class TapAgentService : AccessibilityService() {
         SvcRepo.normalize(target) == SvcRepo.normalize(COMP)
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // ── 助手界面触发 ──
-        //
-        // Android 不允许第三方拿助手的语音识别结果（安全边界）。
-        // 但助手必须把结果显示给用户看，无障碍服务能读到界面上出现的文字。
-        // 于是：用户对助手说「关闭解说」→ 助手显示文字 → 本服务读到 → 执行。
-        //
-        // 只在配置的助手包名里生效，否则全网文字都会被扫，误触发且耗电。
         if (event == null) return
-        AssistantBridge.appContext = applicationContext
-        AssistantBridge.onEvent(
-            event,
-            AppSettings.assistantBridgeOn(this),
-            AppSettings.assistantPkgs(this),
-            windowText = {
-                // 兜底：事件文字没命中时，读整个活动窗口的文字。
-                // 助手把识别结果显示在对话框/列表项里时，event.text 是空的。
-                runCatching {
-                    AssistantBridge.collectText(rootInActiveWindow)
-                }.getOrDefault("")
+
+        // ══════════════════════════════════════════════════════════════
+        // 【关键】这个回调运行在主线程，绝不能在里面对节点树做任何操作
+        //
+        // 踩过的坑（ANR 的真正原因）：
+        //   原来这里直接调 readAllWindows()，而它要遍历所有窗口的节点树：
+        //       rootInActiveWindow + collectText（深度遍历）
+        //       windows + 每窗口 root + collectText（深度遍历）
+        //   每次 = 150+ 次跨进程 binder IPC。
+        //   而事件极频繁（日志显示每秒几十个），
+        //   主线程每秒要做几千次 IPC → 输入事件排不上队 →
+        //   "Input dispatching timed out (Waited 5000ms)" → ANR。
+        //
+        //   实测 ANR 时间：09:16 / 09:21 / 09:29 / 09:36 / 09:42 /
+        //                 10:17 / 10:26 / 11:27 / 11:28 / 13:33 / 13:35 / 13:53
+        //
+        // 现在：主线程只记录「哪个包、什么事件」，然后丢给后台线程。
+        // ══════════════════════════════════════════════════════════════
+
+        val evtPkg = event.packageName?.toString().orEmpty()
+        if (evtPkg.isEmpty()) return
+
+        val evtType = event.eventType
+        val evtText = event.text?.joinToString("|")?.take(40).orEmpty()
+
+        // ── 前台变化 → 决定要不要轮询（纯内存判断，很快）──
+        if (evtPkg.isNotEmpty()) {
+            val pkgs = AppSettings.assistantPkgs(this)
+            val isAssistant = pkgs.any { evtPkg == it || evtPkg.startsWith(it + ".") }
+
+            if (isAssistant) {
+                foregroundPkg = evtPkg
+                lastAssistantEventAt = System.currentTimeMillis()
             }
-        ) { keyword, action ->
-            Diag.log("assist", "命中「$keyword」→ $action")
+        }
+
+        // ── 诊断日志（限流，纯内存）──
+        val now = System.currentTimeMillis()
+        val last = diagPkgAt[evtPkg] ?: 0L
+        if (now - last > 10_000L) {
+            diagPkgAt[evtPkg] = now
+            Diag.log(
+                "assist",
+                "事件 $evtPkg type=$evtType " +
+                    "text=${if (evtText.isEmpty()) "(空)" else evtText.take(30)}"
+            )
+        }
+
+        // ── 重活全部丢后台 ──
+        //
+        // 去重：同一包 300ms 内只处理一次。
+        // 事件风暴时（每秒几十个）能减少 90%+ 的无用遍历。
+        val lastProc = lastEventProcAt[evtPkg] ?: 0L
+        if (now - lastProc < 300L) return
+        lastEventProcAt[evtPkg] = now
+
+        dispatchEvent(evtPkg)
+    }
+
+    /** 在后台线程处理一个事件（读窗口 → 匹配 → 执行）。 */
+    private fun dispatchEvent(evtPkg: String) {
+        val h = eventHandler ?: return
+        h.post {
+            runCatching { processEventOnBg(evtPkg) }
+                .onFailure { Diag.log("assist", "后台处理异常: ${it.message}") }
+        }
+    }
+
+    /** 后台线程里执行的实际处理。 */
+    private fun processEventOnBg(evtPkg: String) {
+        // 线程中途可能被销毁
+        if (!isServiceAlive) return
+
+        AssistantBridge.appContext = applicationContext
+        val enabled = AppSettings.assistantBridgeOn(this)
+        if (!enabled) return
+        val pkgs = AppSettings.assistantPkgs(this)
+
+        // 只在助手包上读窗口（其他 App 的界面文字会误触，而且没必要读）
+        val isAssistant = pkgs.any { evtPkg == it || evtPkg.startsWith(it + ".") }
+        if (!isAssistant) return
+
+        val text = readAllWindowsText()
+        if (text.isEmpty()) return
+
+        AssistantBridge.fireText(text, evtPkg) { kw, action ->
+            Diag.log("assist", "命中「$kw」→ $action")
             Triggers.runAction(this, action, "assist")
         }
+    }
+
+    /** 读所有窗口的文字（后台线程专用）。 */
+    private fun readAllWindowsText(): String {
+        val sb = StringBuilder()
+        runCatching {
+            val r = rootInActiveWindow
+            if (r != null) {
+                try {
+                    val s = AssistantBridge.collectText(r, maxDepth = 10)
+                    if (s.isNotEmpty()) sb.append(s).append(' ')
+                } finally {
+                    runCatching { r.recycle() }
+                }
+            }
+        }
+        runCatching {
+            windows?.forEach { w ->
+                val r = runCatching { w.root }.getOrNull()
+                if (r != null) {
+                    try {
+                        val s = AssistantBridge.collectText(r, maxDepth = 10)
+                        if (s.isNotEmpty() && !sb.contains(s)) sb.append(s).append(' ')
+                    } finally {
+                        runCatching { r.recycle() }
+                    }
+                }
+            }
+        }
+        return sb.toString().trim()
     }
 
     override fun onInterrupt() {
@@ -615,6 +1113,12 @@ class TapAgentService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        isServiceAlive = false
+        eventHandler?.removeCallbacksAndMessages(null)
+        eventThread?.quitSafely()
+        eventThread = null
+        eventHandler = null
+
         release()
         Diag.log("tapagent", "onDestroy -> requestRepair")
         Keepalive.requestRepair(this, "tapagent_destroy")
@@ -622,6 +1126,7 @@ class TapAgentService : AccessibilityService() {
     }
 
     private fun release() {
+        destroyPollThread()
         instance = null
         resetGestureCounters()
         BackTapRuntime.release(this, BackTapRuntime.OWNER_TAPAGENT)
@@ -640,6 +1145,17 @@ class GuardA11yService : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
+        // ══ 1x1 透明悬浮窗保活（参照 GKD）══
+        //
+        // 无障碍服务没有窗口，进程随时可能被 ColorOS 回收。
+        // 挂一个 1x1 透明浮窗后进程获得「有可见窗口」属性，极难被杀。
+        // 窗口 FLAG_NOT_TOUCHABLE，完全不影响触控。
+        runCatching {
+            if (KeepAliveOverlay.attach(this)) {
+                Diag.log("keepalive", "保活生效：" + KeepAliveOverlay.typeLabel())
+            }
+        }
+
         super.onServiceConnected()
         Diag.init(this)
         instance = this
@@ -659,6 +1175,8 @@ class GuardA11yService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        runCatching { KeepAliveOverlay.detach() }
+
         instance = null
         Diag.log("guard", "onDestroy -> requestRepair")
         Keepalive.requestRepair(this, "guard_destroy")
@@ -679,6 +1197,16 @@ object SelfHeal {
             if (prefs.getBoolean("desired_on", false)) {
                 add(GuardA11yService.COMP)
                 if (AppSettings.tapDesiredOn(ctx)) add(TapAgentService.COMP)
+            }
+            // ── 语音桥接开着 → 必须有点按代理 ──
+            //
+            // 踩过的坑：用户反馈"语音完全没反应"，查日志发现点按代理
+            // 被系统清掉了（卸载重装/系统更新后常见）。而桥接靠它读屏，
+            // 没有它就收不到任何事件，表现是"开关看着开着但完全静默"。
+            //
+            // 所以只要桥接开着，就把点按代理也纳入补回范围。
+            if (AppSettings.assistantBridgeOn(ctx)) {
+                add(TapAgentService.COMP)
             }
             addAll(locked)
         }.map { SvcRepo.normalize(it) }.distinct().filter { !SvcRepo.isEnabled(ctx, it) }

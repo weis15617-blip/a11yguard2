@@ -45,8 +45,34 @@ object AppSettings {
         }
     }
 
-    fun setAssistantPkgsRaw(ctx: Context, raw: String) {
-        p(ctx).edit().putString("assistant_pkgs", raw).apply()
+    // ══════════ 助手显示名（别名）══════════
+    //
+    // 用户要求「修改标签、修改名称」。
+    // 存成 "包名=显示名" 的多行文本，简单可靠。
+
+    /** 取所有别名映射。 */
+    fun assistantAliases(ctx: Context): Map<String, String> {
+        val raw = p(ctx).getString("assistant_aliases", "").orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return raw.lines().mapNotNull { line ->
+            val s = line.trim()
+            if (!s.contains('=')) return@mapNotNull null
+            val k = s.substringBefore('=').trim()
+            val v = s.substringAfter('=').trim()
+            if (k.isEmpty() || v.isEmpty()) null else k to v
+        }.toMap()
+    }
+
+    /** 设置某个包的显示名（传空字符串 = 删除别名）。 */
+    fun setAssistantAlias(ctx: Context, pkg: String, name: String) {
+        val cur = assistantAliases(ctx).toMutableMap()
+        if (name.isBlank()) cur.remove(pkg) else cur[pkg] = name.trim()
+        val raw = cur.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        p(ctx).edit().putString("assistant_aliases", raw).commit()
+    }
+
+        fun setAssistantPkgsRaw(ctx: Context, raw: String) {
+        p(ctx).edit().putString("assistant_pkgs", raw).commit()
     }
 
     fun assistantPkgs(ctx: Context): List<String> =
@@ -80,7 +106,70 @@ object AppSettings {
      * 存成单个字符串而不是 Set/Map，是为了**保持顺序**：
      * 匹配时长关键词优先，否则「解说」会抢在「开启解说」之前命中。
      */
+
+    /**
+     * 关键词格式版本。
+     *
+     * 1 = 旧的「开启/打开/关闭/关掉」（4 个动词）
+     * 2 = 新的「启动/停止」（2 个动词）+ 服务名截 2 字
+     */
+    private const val KEYWORDS_VERSION = 7
+
+    /**
+     * 迁移旧格式关键词到新格式。
+     *
+     * 只在版本号不匹配时执行一次。
+     *
+     * 旧：开启解说Max / 打开解说Max / 关闭解说Max / 关掉解说Max
+     * 新：启动解说 / 停止解说
+     */
+    private fun migrateKeywordsIfNeeded(ctx: Context) {
+        val sp = p(ctx)
+        val ver = sp.getInt("voice_keywords_version", 1)
+        if (ver >= KEYWORDS_VERSION) return
+
+        // ── 用户改过就别自动迁移 ──
+        //
+        // 踩过的坑：用户手动改了关键词，但版本号写入失败（apply 异步 +
+        // 进程被杀），下次启动又触发迁移 → 用户的修改被清空重生成覆盖。
+        //
+        // 现在：只要用户主动保存过，就只升版本号，不动内容。
+        val userEdited = sp.getBoolean("voice_keywords_user_edited", false)
+        if (userEdited) {
+            sp.edit().putInt("voice_keywords_version", KEYWORDS_VERSION).commit()
+            Diag.log("voice", "用户已手动编辑过关键词 → 跳过自动迁移")
+            return
+        }
+
+        val raw = sp.getString("voice_keywords", "").orEmpty()
+        // 版本号用 commit 同步写，避免"迁移了但版本号没落盘"导致反复迁移
+        sp.edit().putInt("voice_keywords_version", KEYWORDS_VERSION).commit()
+        if (raw.isBlank()) return
+
+        // ── v7 迁移：清空重生成，确保动作用 toggle ──
+        //
+        // 踩过的坑：v6 生成的存储里是
+        //     解说|off:com.nirenr.talkman/...TalkManAccessibilityService
+        // 动作固定 off（只关不开），所以「关闭后说解说无法开启」。
+        //
+        // 正确格式是裸组件名（toggle 语义）：
+        //     解说|com.nirenr.talkman/...TalkManAccessibilityService
+        //
+        // 现在清空重生成，生成代码用的就是裸组件名。
+        sp.edit().putString("voice_keywords", "").commit()
+
+        val generated = generateKeywordsForInstalledServices(ctx)
+        if (generated.isNotEmpty()) {
+            sp.edit().putString("voice_keywords", generated).apply()
+        }
+        Diag.log(
+            "voice",
+            "关键词已重新生成 v7（toggle 语义）：${raw.lines().size} 行 → ${generated.lines().size} 行"
+        )
+    }
+
     fun voiceKeywordsRaw(ctx: Context): String {
+        migrateKeywordsIfNeeded(ctx)
         val saved = p(ctx).getString("voice_keywords", "").orEmpty()
         if (saved.isNotEmpty()) return saved
 
@@ -110,9 +199,33 @@ object AppSettings {
      *   关闭X | <comp>            （切换语义，当前是开就会关）
      */
     private fun generateKeywordsForInstalledServices(ctx: Context): String {
-        val rows: List<SvcRow> = runCatching { SvcRepo.all(ctx) }
+        // ── 只给「已启用的服务」生成关键词 ──
+        //
+        // 踩过的坑：同一个包 com.nirenr.talkman 里有两个服务
+        //   TalkManAccessibilityService（label "解说Max"，用户真正启用的）
+        //   TalkBackService            （label "解说辅助服务"，不启用）
+        // 两个都截成 2 字后都是「解说」，先遍历到的占住名字，
+        // 结果用户说「解说」切到了那个没启用的服务 → 无效。
+        //
+        // 现在只处理已启用的服务：
+        //   · 用户要控制的就是他启用的那些
+        //   · 名字冲突自然消失
+        //   · 想控制未启用的服务，先在系统设置里启用它
+        val allRows: List<SvcRow> = runCatching { SvcRepo.all(ctx) }
             .getOrDefault(emptyList<SvcRow>())
             .filter { row -> row.comp.isNotEmpty() }
+        // ── 生成范围 ──
+        //
+        // 三档：
+        //   ① 已启用的服务（用户当前在用，最优先）
+        //   ② 读屏软件（即使未启用也给关键词 —— 用户可能刚要启用它，
+        //      实测天坦读屏就是这种情况：装着但没启用，列表里就消失了）
+        //   ③ 其他未启用的服务不生成（避免几百条噪音）
+        val enabledRows = allRows.filter { it.enabled }
+        val readerRows = allRows.filter { row ->
+            AssistantBridge.isScreenReader(row.pkg) && !row.enabled
+        }
+        val rows = (enabledRows + readerRows).ifEmpty { allRows }
         if (rows.isEmpty()) return ""
 
         val sb = StringBuilder()
@@ -150,25 +263,43 @@ object AppSettings {
 
             variants.forEach { variant ->
                 if (variant.isEmpty()) return@forEach
-                // 中文和英文都生成：TalkBack 这类英文用户会说
-                var name = variant
+                // ── 名字去重策略（关键修复）──
+                //
+                // 实测问题：「解说」被绑到了
+                //   com.nirenr.talkman/com.google.android.marvin.talkback.TalkBackService
+                // 而真正要控制的是
+                //   com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService
+                //
+                // 原来撞名时加 2/3 后缀，结果表里是「解说 / 解说2 / 解说3」，
+                // 用户说「解说」永远对不上真正启用的那个服务。
+                //
+                // 现在：名字被占就跳过，不加后缀。
+                //      配合「已启用服务优先排序」，正确的服务会先占住名字。
+                val name = shortenServiceName(variant)
+                if (name.isEmpty()) return@forEach
                 if (used.contains(name)) {
-                    var n = 2
-                    while (used.contains("$name$n")) n++
-                    name = "$name$n"
+                    return@forEach   // 名字已被占用（更重要的服务占的）→ 跳过
                 }
                 used.add(name)
 
-                // 四种说法全部用**幂等**语义：
-                //   开启/打开 → ensure:（只开不关）
-                //   关闭/关掉 → off:   （只关不开）
+                // ── 只生成一条，用 Toggle 语义 ──
                 //
-                // 用切换语义（裸组件名）的后果：界面派发多次 → 切两次回到原位，
-                // 用户看到「关了又立刻开」。
-                sb.append("开启").append(name).append('|').append("ensure:").append(comp).append('\n')
-                sb.append("打开").append(name).append('|').append("ensure:").append(comp).append('\n')
-                sb.append("关闭").append(name).append('|').append("off:").append(comp).append('\n')
-                sb.append("关掉").append(name).append('|').append("off:").append(comp).append('\n')
+                // 用户实测反馈：说「开启解说」没反应、说「启动解说」也没反应，
+                // 只有某些词碰巧能用。原因是关键词表里有 N 个变体，
+                // 用户说的词不在表里就不匹配。
+                //
+                // 新方案：**只匹配服务名的 2 个字**，动作用 Toggle。
+                //
+                //   说「解说」        → 命中
+                //   说「启动解说」    → 命中（包含"解说"）
+                //   说「开启解说」    → 命中
+                //   说「关闭解说」    → 命中
+                //   说「巴拉巴拉解说」→ 命中
+                //
+                //   开着就关，关着就开 —— 不需要区分"启动"还是"停止"。
+                //
+                // 这样关键词表从 4 条/服务降到 1 条，且任何说法都有效。
+                sb.append(name).append('|').append(comp).append('\n')
             }
         }
 
@@ -179,6 +310,73 @@ object AppSettings {
     }
 
     /**
+     * 英文服务名的中文别名。
+     *
+     * 中文语音识别对英文单词很不友好：
+     *   "TalkBack" → "淘宝"、"透可巴克"
+     *   "SandFly"  → 基本识别不出来
+     *
+     * 给它一个简短的中文别名，识别率高得多。
+     */
+    private val EN_ALIAS = mapOf(
+        "talkback" to "读屏",
+        "talkman" to "解说",
+        "sandfly" to "沙蝇",
+        "backtalk" to "回话",
+        "selecttospeak" to "随选",
+        "gkd" to "搞快点",
+        "voiceback" to "语音",
+        "viewtalk" to "看图",
+        "switchaccess" to "开关",
+        "brailleime" to "盲文",
+        "handwriting" to "手写"
+    )
+
+    /**
+     * 把英文服务名映射成中文别名。
+     *
+     * 找不到映射时返回 null（保留原名）。
+     */
+    private fun chineseAliasFor(s: String): String? {
+        if (s.isEmpty()) return null
+        val lower = s.lowercase()
+        // 精确或包含匹配
+        EN_ALIAS.forEach { (k, v) ->
+            if (lower.contains(k)) return v
+        }
+        return null
+    }
+
+        /**
+     * 把服务名截短到「方便喊」的程度。
+     *
+     * 规则：
+     *   · 纯中文名 → 截到 2 个字（"解说Max" 已经过清洗，这里是 "解说"）
+     *   · 中英混合 → 保留中文部分，截 2 字
+     *   · 纯英文名 → 保留原样（"TalkBack" 截成 "Ta" 没法喊）
+     *
+     * 为什么 2 字：用户实测「启动解说」比「启动解说Max」好识别。
+     * 但截短会撞名，撞了由调用方加数字后缀。
+     */
+    private fun shortenServiceName(s: String): String {
+        if (s.isEmpty()) return s
+
+        // 英文名优先映射成中文别名（中文语音识别准确率高得多）
+        chineseAliasFor(s)?.let { return it }
+
+        // 先去掉「无障碍」前缀 —— 截前 2 字会把「无障碍守护」变成「无障」，
+        // 喊出来不知所云。去掉前缀后是「守护」，反而通顺。
+        var work = s.removePrefix("无障碍").trim()
+        if (work.isEmpty()) work = s
+
+        // 只统计中文字符
+        val chinese = work.filter { it.code in 0x4E00..0x9FFF }
+        if (chinese.isEmpty()) return s          // 纯英文/数字，原样返回
+
+        return if (chinese.length <= 2) chinese else chinese.substring(0, 2)
+    }
+
+        /**
      * 去掉版本尾缀，得到更短的名字。
      *
      * 「解说Max」→「解说」，「TalkBack 2」→「TalkBack」
@@ -248,8 +446,72 @@ object AppSettings {
         return s.trim()
     }
 
+    /**
+     * 唤醒词（魔法词）。
+     *
+     * 空字符串 = 不需要前缀，直接说口令就触发。
+     * 非空 = 必须先说这个词，后面的口令才生效。
+     *
+     * 用途：
+     *   · 避免日常对话里出现"启动"就误触发
+     *   · 多人/多设备区分
+     *   · 固定短词的语音识别准确率高，能帮带出后面的关键词
+     */
+    fun voiceWakeWord(ctx: Context): String =
+        p(ctx).getString("voice_wake_word", "").orEmpty().trim()
+
+    // ══════════ 口令单条启用/禁用 ══════════
+    //
+    // 存在单独的 key 里，不动原有的 "关键词|动作" 格式，
+    // 这样旧配置完全兼容（旧配置没有这个 key = 全部启用）。
+
+    /** 被用户关掉的口令集合（存关键词文本，不含动作部分）。 */
+    fun disabledPhrases(ctx: Context): Set<String> =
+        p(ctx).getStringSet("voice_keywords_disabled", emptySet())
+            ?.toSet().orEmpty()
+
+    /** 某条口令是否启用（默认启用）。 */
+    fun isPhraseEnabled(ctx: Context, phrase: String): Boolean =
+        phrase !in disabledPhrases(ctx)
+
+    /** 设置某条口令的启用状态。 */
+    fun setPhraseEnabled(ctx: Context, phrase: String, enabled: Boolean) {
+        val cur = disabledPhrases(ctx).toMutableSet()
+        if (enabled) cur.remove(phrase) else cur.add(phrase)
+        p(ctx).edit().putStringSet("voice_keywords_disabled", cur).commit()
+    }
+
+    /** 全部启用。 */
+    fun enableAllPhrases(ctx: Context) {
+        p(ctx).edit().putStringSet("voice_keywords_disabled", emptySet()).apply()
+    }
+
+    // ══════════ 魔法词开关 ══════════
+
+    /** 魔法词是否启用（默认关）。 */
+    fun voiceWakeEnabled(ctx: Context): Boolean =
+        p(ctx).getBoolean("voice_wake_enabled", false)
+
+    fun setVoiceWakeEnabled(ctx: Context, on: Boolean) {
+        p(ctx).edit().putBoolean("voice_wake_enabled", on).commit()
+    }
+
+        fun setVoiceWakeWord(ctx: Context, w: String) {
+        p(ctx).edit().putString("voice_wake_word", w.trim()).commit()
+    }
+
     fun setVoiceKeywordsRaw(ctx: Context, raw: String) {
-        p(ctx).edit().putString("voice_keywords", raw).apply()
+        // ⚠️ 必须用 commit() 而不是 apply()
+        //
+        // apply() 异步写盘，进程被杀就丢。用户反馈"改完关键词启动语音助手
+        // 就停止运行，再进去发现没保存"——就是写盘没完成进程就没了。
+        //
+        // commit() 同步写盘（几毫秒），保证保存立即生效。
+        p(ctx).edit()
+            .putString("voice_keywords", raw)
+            .putBoolean("voice_keywords_user_edited", true)   // 标记用户改过
+            .putLong("voice_keywords_saved_at", System.currentTimeMillis())
+            .commit()
     }
 
     /**
@@ -274,13 +536,23 @@ object AppSettings {
         val c = kwCache
         if (c != null && kwCacheSig == raw) return c
 
+        // 去重：同一个关键词只保留第一条
+        //
+        // 踩过的坑：重复点「✎ 改名」会追加重复条目
+        //   毛毯|com.android.tback/...
+        //   毛毯|com.android.tback/...   ← 完全一样
+        // 虽然不影响匹配（第一条命中就返回），但列表里看着乱，
+        // 而且用户删了一条另一条还在。
+        val seen = HashSet<String>()
         val fresh = raw.lines().mapNotNull { line ->
             val s = line.trim()
             if (s.isEmpty() || !s.contains('|')) return@mapNotNull null
             val k = s.substringBefore('|').trim()
             val v = s.substringAfter('|').trim()
-            if (k.isEmpty() || v.isEmpty()) null
-            else Triple(k.replace(" ", "").lowercase(), k, v)
+            if (k.isEmpty() || v.isEmpty()) return@mapNotNull null
+            val norm = k.replace(" ", "").lowercase()
+            if (!seen.add(norm)) return@mapNotNull null   // 重复，跳过
+            Triple(norm, k, v)
         }
         kwCache = fresh
         kwCacheSig = raw
@@ -308,18 +580,21 @@ object AppSettings {
     /**
      * 默认关键词。
      *
-     * 为什么给「开启解说」和「打开解说」都配：语音识别对口语说法不固定，
-     * 同一个意图可能有多种表达，多给几个同义词命中率会高很多。
+     * 只保留「启动 / 停止」两个动词。
+     *
+     * 原来配了 6 种说法（开启/打开/启动/关闭/关掉/停止），
+     * 本意是覆盖口音差异，实测反而添乱：
+     *   · 「开启解说」4 个字，语音识别容易漏字
+     *   · 某些识别器把「关闭」和「关掉」归一成不同结果
+     *   · 关键词表长了，用户想改也找不着
+     *
+     * 现在只有 4 行（启动/停止 × 解说/守护），用户一眼能改。
      */
     val DEFAULT_VOICE_KEYWORDS: String = listOf(
-        "开启解说" to "ensure:com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService",
-        "打开解说" to "ensure:com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService",
         "启动解说" to "ensure:com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService",
-        "关闭解说" to "com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService",
-        "关掉解说" to "com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService",
         "停止解说" to "com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService",
-        "开启守护" to "ensure:master",
-        "关闭守护" to "master"
+        "启动守护" to "ensure:master",
+        "停止守护" to "master"
     ).joinToString("\n") { it.first + "|" + it.second }
 
     const val ACT_NONE = "none"
@@ -363,6 +638,14 @@ object AppSettings {
      */
     const val ACT_OFF_PREFIX = "off:"
 
+
+    /** 是否启用「1x1 透明悬浮窗保活」（参照 GKD）。默认开启。 */
+    fun keepAliveOverlayOn(ctx: Context): Boolean =
+        p(ctx).getBoolean("keepalive_overlay_on", true)
+
+    fun setKeepAliveOverlayOn(ctx: Context, on: Boolean) {
+        p(ctx).edit().putBoolean("keepalive_overlay_on", on).commit()
+    }
 
     fun p(ctx: Context): SharedPreferences = SvcRepo.prefs(ctx)
 
@@ -579,7 +862,159 @@ object AppSettings {
     /** 触发次数：2 或 3。 */
     fun backTapCount(ctx: Context): Int = p(ctx).getInt("backtap_count", 2).coerceIn(2, 3)
 
+    // ══════════ 敲击节奏（两下之间最多隔多久）══════════
+    //
+    // 原来写死 500ms。但手快的人 150ms 就敲完，手慢的人要 600ms，
+    // 统一 500ms 对手慢的人几乎不可用（第二下被判成"太远"而作废）。
+    //
+    // 提案来自用户：不要让他猜数字，而是让他真敲几次，
+    // 量出他自己的间隔，然后推荐最近的档位。
+
+    /** 可选档位（毫秒）。用户实测后推荐最接近的一个。 */
+    val TAP_GAP_STEPS = intArrayOf(100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 700)
+
+    /** 当前敲击间隔上限（毫秒）。 */
+    fun backTapGapMaxMs(ctx: Context): Int =
+        p(ctx).getInt("backtap_gap_max_ms", 500).coerceIn(100, 800)
+
+    fun setBackTapGapMaxMs(ctx: Context, ms: Int) {
+        p(ctx).edit().putInt("backtap_gap_max_ms", ms.coerceIn(100, 800)).apply()
+    }
+
+    /**
+     * 把实测间隔舍入到最近的档位。
+     *
+     * 用户说："敲击是 230，你就推荐 250" —— 取最近的，不是向下取。
+     */
+    fun nearestTapGapStep(rawMs: Int): Int {
+        var best = TAP_GAP_STEPS.first()
+        var bestDiff = Int.MAX_VALUE
+        for (s in TAP_GAP_STEPS) {
+            val d = kotlin.math.abs(s - rawMs)
+            if (d < bestDiff) {
+                bestDiff = d
+                best = s
+            }
+        }
+        return best
+    }
+
+    // ══════════ 摇一摇冷却 ══════════
+
+    val SHAKE_COOLDOWN_STEPS = intArrayOf(600, 800, 1000, 1200, 1500, 1800, 2000)
+
+    fun shakeCooldownMs(ctx: Context): Int =
+        p(ctx).getInt("shake_cooldown_ms", 1000).coerceIn(500, 2500)
+
+    fun setShakeCooldownMs(ctx: Context, ms: Int) {
+        p(ctx).edit().putInt("shake_cooldown_ms", ms.coerceIn(500, 2500)).apply()
+    }
+
+    fun nearestShakeCooldownStep(rawMs: Int): Int {
+        var best = SHAKE_COOLDOWN_STEPS.first()
+        var bestDiff = Int.MAX_VALUE
+        for (s in SHAKE_COOLDOWN_STEPS) {
+            val d = kotlin.math.abs(s - rawMs)
+            if (d < bestDiff) {
+                bestDiff = d
+                best = s
+            }
+        }
+        return best
+    }
+
     /** 灵敏度档位 1..10（10 最灵敏），映射见 [BackTapLogic.paramsForSensitivity]。 */
+    // ══════════ 手势校准 ══════════
+    //
+    // 不同人的敲击力度差异极大：轻敲 Z 峰值 0.006，重敲 0.02 以上。
+    // 全局参数只能折中，校准让每个用户用自己的数据定阈值。
+    //
+    // 参考：Google TapNet 用 32 个人的数据训练来覆盖这种差异，
+    // 但它的数据集从未公开。校准是轻量等效方案。
+
+    /** 敲击校准结果。null 字段表示该值用全局默认。 */
+    data class TapCalibration(
+        /** 峰值门限（hpKey 绝对值）。 */
+        val minPeak: Float,
+        /** Z 轴主导性倍数。 */
+        val zDominance: Float,
+        /** 角速度上限（rad/s）。 */
+        val gyroMax: Float,
+        /** 校准时的样本数（<8 视为不可靠）。 */
+        val samples: Int,
+        /** 校准时间戳。 */
+        val at: Long
+    )
+
+    private const val K_TAP_CALIB = "tap_calibration"
+
+    /** 读取敲击校准结果。无校准返回 null。 */
+    fun tapCalibration(ctx: Context): TapCalibration? {
+        val raw = p(ctx).getString(K_TAP_CALIB, "").orEmpty()
+        if (raw.isBlank()) return null
+        return runCatching {
+            val arr = raw.split('|')
+            if (arr.size < 5) return null
+            TapCalibration(
+                minPeak = arr[0].toFloat(),
+                zDominance = arr[1].toFloat(),
+                gyroMax = arr[2].toFloat(),
+                samples = arr[3].toInt(),
+                at = arr[4].toLong()
+            )
+        }.getOrNull()
+    }
+
+    /** 保存敲击校准结果。 */
+    fun setTapCalibration(ctx: Context, c: TapCalibration) {
+        val s = listOf(
+            c.minPeak.toString(), c.zDominance.toString(),
+            c.gyroMax.toString(), c.samples.toString(), c.at.toString()
+        ).joinToString("|")
+        p(ctx).edit().putString(K_TAP_CALIB, s).apply()
+    }
+
+    /** 清除敲击校准（恢复默认）。 */
+    fun clearTapCalibration(ctx: Context) {
+        p(ctx).edit().remove(K_TAP_CALIB).apply()
+    }
+
+    /** 摇一摇校准结果。 */
+    data class ShakeCalibration(
+        /** 触发阈值（m/s²，线性加速度）。 */
+        val threshold: Int,
+        /** 样本数。 */
+        val samples: Int,
+        /** 校准时间戳。 */
+        val at: Long
+    )
+
+    private const val K_SHAKE_CALIB = "shake_calibration"
+
+    fun shakeCalibration(ctx: Context): ShakeCalibration? {
+        val raw = p(ctx).getString(K_SHAKE_CALIB, "").orEmpty()
+        if (raw.isBlank()) return null
+        return runCatching {
+            val arr = raw.split('|')
+            if (arr.size < 3) return null
+            ShakeCalibration(
+                threshold = arr[0].toInt(),
+                samples = arr[1].toInt(),
+                at = arr[2].toLong()
+            )
+        }.getOrNull()
+    }
+
+    fun setShakeCalibration(ctx: Context, c: ShakeCalibration) {
+        val s = listOf(c.threshold.toString(), c.samples.toString(), c.at.toString())
+            .joinToString("|")
+        p(ctx).edit().putString(K_SHAKE_CALIB, s).apply()
+    }
+
+    fun clearShakeCalibration(ctx: Context) {
+        p(ctx).edit().remove(K_SHAKE_CALIB).apply()
+    }
+
     fun backTapSensitivity(ctx: Context): Int =
         p(ctx).getInt("backtap_sensitivity", BackTapLogic.LEVEL_DEFAULT)
             .coerceIn(BackTapLogic.LEVEL_MIN, BackTapLogic.LEVEL_MAX)

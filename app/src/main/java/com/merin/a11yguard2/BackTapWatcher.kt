@@ -30,14 +30,44 @@ class BackTapWatcher(
 ) : SensorEventListener {
 
     companion object {
-        private const val PERIOD_SCREEN_ON_US = 5_000      // 200 Hz
-        private const val PERIOD_SCREEN_OFF_US = 10_000    // 100 Hz
+        // ── 采样周期：耗电优化的核心参数 ──
+        //
+        // 实测 dumpsys sensorservice 发现：加速度计和陀螺仪都是 200Hz，
+        // 每秒 400 次回调，是这台手机上最大的耗电来源。
+        //
+        // 业界参考：
+        //   · Google Pixel Columbus / TapTap   100 Hz
+        //   · Google TapNet（CHI 2021 论文）    100 Hz
+        //   · Apple Back Tap                   约 100 Hz
+        //   · Square Seismic（摇一摇）          50 Hz
+        //
+        // 背敲脉冲宽 5-15ms，100Hz（10ms 间隔）能抓住主峰，
+        // PeakDetector 还会做插值，精度基本无损。
+        private const val PERIOD_SCREEN_ON_US = 10_000     // 100 Hz（原 200Hz）
+        private const val PERIOD_SCREEN_OFF_US = 20_000    // 50 Hz（原 100Hz）
+
+        /**
+         * 陀螺仪采样周期。
+         *
+         * 陀螺仪只用于「否决」判断 —— 分辨是背敲还是整机在动。
+         * 这个判断不需要高精度，25Hz 足够。
+         * 原来跟加速度计同频（200Hz），白白多一倍回调。
+         */
+        private const val GYRO_PERIOD_US = 40_000          // 25 Hz
         private const val WAKE_TAG = "a11yguard2:backtap"
     }
 
     private val sm: SensorManager? = ctx.getSystemService(SensorManager::class.java)
     private val power: PowerManager? = ctx.getSystemService(PowerManager::class.java)
-    private val detector = BackTapLogic.Detector()
+    internal val detector = BackTapLogic.Detector()
+
+    /**
+     * 上一次写 gate 日志时的「实质内容指纹」。
+     *
+     * 用来避免每 5 秒重复写同一行 —— 实测那样会让 [backtap] 占掉
+     * 84% 的日志量，真正有用的诊断信息被完全淹没。
+     */
+    private var lastGateSig: List<Any>? = null
 
     private var registered = false
     private var currentPeriodUs = 0
@@ -61,6 +91,14 @@ class BackTapWatcher(
 
     fun reload() {
         val sp = AppSettings
+
+        // ── 同步敲击节奏（两下之间最多隔多久）──
+        //
+        // 原来写死 500ms。手慢的用户（比如老人）两下间隔 600ms，
+        // 第二下会被判"太远"而作废，等于完全用不了。
+        // 现在读用户配置；默认 500ms。
+        BackTapLogic.gapMaxNs = sp.backTapGapMaxMs(ctx) * 1_000_000L
+
         val params = BackTapLogic.paramsForSensitivity(sp.backTapSensitivity(ctx))
         // 三击目标非空 → 启用双模式（敲 2 下先等一拍，看是否要敲第 3 下）
         detector.configure(params, sp.backTapCount(ctx), sp.backTapDualMode(ctx))
@@ -128,7 +166,21 @@ class BackTapWatcher(
         screenReceiver = r
     }
 
-    private fun applyRegistration() {
+    /** 开始测量敲击节奏（不触发任何动作）。 */
+    fun startMeasure() {
+        detector.startMeasure()
+        Diag.log("backtap", "开始测量节奏")
+    }
+
+    /** 结束测量，返回采集到的间隔（毫秒）。 */
+    fun stopMeasure(): List<Long> {
+        val r = detector.stopMeasure()
+        val median = r.sorted().let { if (it.isEmpty()) 0L else it[it.size / 2] }
+        Diag.log("backtap", "测量结束：${r.size} 个间隔，中位数 ${median}ms")
+        return r
+    }
+
+        private fun applyRegistration() {
         // ⚠️ 必须先检查总开关：早期版本只看 screenOn/allowScreenOff，
         // 导致用户关掉「背面敲击」后传感器仍在注册、敲击仍会触发服务切换。
         // 这是状态泄漏，必须在注册前拦住。
@@ -158,7 +210,8 @@ class BackTapWatcher(
 
         // 陀螺仪：与加速度计同时注册（Google Columbus 的做法）。
         // 它只用于"否决"，不参与置信度计算，所以采样率可以低一些。
-        registerGyro(period)
+        // 陀螺仪用独立低频周期，不跟加速度计走
+        registerGyro(GYRO_PERIOD_US)
 
         if (!screenOn && allowScreenOff) acquireWakeLock() else releaseWakeLock()
     }
@@ -273,19 +326,48 @@ class BackTapWatcher(
         debugSamples++
         if (debugSamples >= 500) {
             debugSamples = 0
-            Diag.log(
-                "backtap",
-                "采样=${detector.totalSamples} 敲击=${detector.totalTaps} " +
-                    "区间=${detector.peakInRange} 配对=${detector.pairedCount} " +
-                    "信号[maxZ=%.2f maxSlope=%.2f maxHp=%.4f 门限=%.3f]"
-                        .format(
-                            detector.maxZDev, detector.maxSlope,
-                            detector.maxHpKey,
-                            AppSettings.backTapSensitivity(ctx).let {
-                                BackTapLogic.paramsForSensitivity(it).minNoise
-                            }
-                        )
+            // 诊断：Gating 三道否决的计数很关键 ——
+            // 如果「配对」很多但「敲击」很少，看这三项就知道卡在哪：
+            //   拒Z  → 说明 XY 变化也大，是整机被推动而不是敲击
+            //   拒陀  → 说明敲击瞬间在读屏/转手机，角速度过大
+            //   拒弱  → 说明信号太弱，可能是敲得太轻或位置不对
+            // ── 只在「实质内容变了」时才写日志 ──
+            //
+            // 实测：1884 行日志里 1578 行是这一行（84%），而且内容完全一样，
+            // 只有「采样」计数在涨。每 5 秒重复一次，一天 17000 行。
+            //
+            // 采样计数不算实质变化 —— 它一直在涨，不能作为写日志的依据。
+            // 用「敲击/区间/配对/三个拒绝数/信号峰值」做指纹。
+            val gateSig: List<Any> = listOf<Any>(
+                detector.totalTaps,
+                detector.peakInRange,
+                detector.pairedCount,
+                detector.gateZRejected,
+                detector.gateGyroRejected,
+                detector.gateWeakRejected,
+                (detector.maxZDev * 10).toInt(),
+                (detector.maxSlope * 10).toInt(),
+                (detector.maxHpKey * 10000).toInt()
             )
+            if (gateSig != lastGateSig) {
+                lastGateSig = gateSig
+                Diag.log(
+                    "backtap",
+                    "采样=${detector.totalSamples} 敲击=${detector.totalTaps} " +
+                        "区间=${detector.peakInRange} 配对=${detector.pairedCount} " +
+                        "拒Z=${detector.gateZRejected} " +
+                        "拒陀=${detector.gateGyroRejected} " +
+                        "拒弱=${detector.gateWeakRejected} " +
+                        "信号[maxZ=%.2f maxSlope=%.2f maxHp=%.4f 门限=%.3f]"
+                            .format(
+                                detector.maxZDev, detector.maxSlope,
+                                detector.maxHpKey,
+                                AppSettings.backTapSensitivity(ctx).let {
+                                    BackTapLogic.paramsForSensitivity(it).minNoise
+                                }
+                            )
+                )
+            }
         }
         if (ev == null) return
         onEvent(ev)

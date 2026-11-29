@@ -98,6 +98,8 @@ object ToggleRouter {
             val res = providerFor(route).toggle(ctx, comp, want)
             Diag.log("route", "try ${res.logLine()}")
             if (res.ok) {
+                // 无障碍状态变了 → 让服务列表缓存失效（避免拍到旧数据）
+                SvcRepo.invalidateAll()
                 confirmAfterToggle(ctx, want)
                 return res
             }

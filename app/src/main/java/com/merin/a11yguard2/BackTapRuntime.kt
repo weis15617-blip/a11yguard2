@@ -51,6 +51,23 @@ object BackTapRuntime {
     }
 
     /** 设置页改动（开关/次数/灵敏度/熄屏策略/震动）后调用，立即生效。 */
+    // ══════════ 节奏测量（转发给 watcher）══════════
+
+    /** 开始测量敲击节奏。 */
+    fun startMeasure() {
+        synchronized(lock) { watcher?.startMeasure() }
+    }
+
+    /** 当前已测量的敲击次数。 */
+    fun measureCount(): Int = synchronized(lock) {
+        watcher?.let { runCatching { it.detector.measureTapsCount() }.getOrDefault(0) } ?: 0
+    }
+
+    /** 结束测量，返回间隔列表（毫秒）。 */
+    fun stopMeasure(): List<Long> = synchronized(lock) {
+        watcher?.stopMeasure() ?: emptyList()
+    }
+
     fun reload() {
         synchronized(lock) {
             watcher?.reload()

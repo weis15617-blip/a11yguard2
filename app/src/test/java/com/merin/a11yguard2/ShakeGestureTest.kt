@@ -53,15 +53,98 @@ class ShakeGestureTest {
     // ══════════ 原版参数锁死 ══════════
 
     @Test
-    fun constantsMatchSquareSeismic() {
-        // 这些值直接来自 Square 源码，改动必须是有意的
+    fun constantsMatchIndustryBaseline() {
+        // 三个灵敏度常量仍沿用 Square 原值（保留作对照）
         assertEquals(11, ShakeLogic.SENSITIVITY_LIGHT)
         assertEquals(13, ShakeLogic.SENSITIVITY_MEDIUM)
         assertEquals(15, ShakeLogic.SENSITIVITY_HARD)
-        assertEquals(500_000_000L, ShakeLogic.MAX_WINDOW_NS)
-        assertEquals(250_000_000L, ShakeLogic.MIN_WINDOW_NS)
+
+        // 窗口从 Seismic 的 500ms 缩到 250ms。
+        //
+        // 原因：500ms 是给「摇一摇换歌」设计的（用户会刻意大幅摇），
+        // 而我们要响应日常场景，窗口越长累积误判越多。
+        // Google TapNet（CHI 2021）用的是 150ms，我们取 250ms 折中。
+        assertEquals(250_000_000L, ShakeLogic.MAX_WINDOW_NS)
+        assertEquals(125_000_000L, ShakeLogic.MIN_WINDOW_NS)
+
         assertEquals(4, ShakeLogic.MIN_QUEUE_SIZE)
         assertEquals(1000L, ShakeLogic.COOLDOWN_MS)
+
+        // 陀螺仪否决阈值（参考 TapNet 的 gating 思路）
+        assertEquals(3.5f, ShakeLogic.ROTATION_VETO_RAD_S)
+    }
+
+    // ══════════ 线性加速度模式（参考 Apple CoreMotion）══════════
+
+    @Test
+    fun linearMode_hasLowerThresholdRange() {
+        // RAW（含重力）静止约 9.8，阈值必须更高
+        ShakeLogic.mode = ShakeLogic.Mode.RAW
+        val rawMin = ShakeLogic.thresholdForSensitivity(10)
+        val rawMax = ShakeLogic.thresholdForSensitivity(1)
+
+        // LINEAR（去重力）静止约 0，阈值可以低得多
+        ShakeLogic.mode = ShakeLogic.Mode.LINEAR
+        val linMin = ShakeLogic.thresholdForSensitivity(10)
+        val linMax = ShakeLogic.thresholdForSensitivity(1)
+
+        assertTrue("线性模式最灵敏阈值应低于含重力模式", linMin < rawMin)
+        assertTrue("线性模式最不灵敏阈值应低于含重力模式", linMax < rawMax)
+        assertTrue("线性模式最灵敏应在 4-8 之间（轻摇即可）", linMin in 4..8)
+        assertTrue("线性模式最不灵敏应在 18-26 之间（要用力）", linMax in 18..26)
+
+        // 恢复默认，避免影响后续测试
+        ShakeLogic.mode = ShakeLogic.Mode.RAW
+    }
+
+    @Test
+    fun rotationVeto_blocksSlowRotation() {
+        // 构造：线性加速度略超阈值，但角速度很大 → 应被否决
+        ShakeLogic.mode = ShakeLogic.Mode.RAW
+        ShakeLogic.rotationVetoEnabled = true
+        val d = ShakeLogic.Detector()
+        val th = ShakeLogic.thresholdForSensitivity(5)
+
+        // 加速度刚好超阈值 20%，但角速度 6 rad/s（转手机看屏幕的典型值）
+        val accel = th * 1.2f
+        val steps = (0 until 40).map { i ->
+            d.step(
+                timestampNs = i * 5_000_000L,
+                ax = 0f, ay = 0f, az = accel,
+                threshold = th,
+                needCount = 3,
+                nowMs = i * 5L,
+                gyroMag = 6.0f
+            )
+        }
+        assertTrue("大角速度时不应触发", steps.none { it.triggered })
+    }
+
+    @Test
+    fun rotationVeto_doesNotBlockStrongShake() {
+        // 加速度远超阈值（2 倍以上）时，即使角速度大也不否决 ——
+        // 否则真实猛摇会被误杀。
+        //
+        // 注意 nowMs 的推进：每次采样要推进足够时间，否则会被
+        // COOLDOWN_MS(1000) 挡住而不是被 veto 挡住，测试就失去意义。
+        ShakeLogic.mode = ShakeLogic.Mode.RAW
+        ShakeLogic.rotationVetoEnabled = true
+        val d = ShakeLogic.Detector()
+        val th = ShakeLogic.thresholdForSensitivity(5)
+
+        val accel = th * 3.0f   // 远强于阈值
+        // 每采样推进 20ms（模拟 50Hz），80 个采样 = 1.6s，足够跨过冷却
+        val steps = (0 until 80).map { i ->
+            d.step(
+                timestampNs = i * 20_000_000L,
+                ax = 0f, ay = 0f, az = accel,
+                threshold = th,
+                needCount = 3,
+                nowMs = i * 20L,
+                gyroMag = 6.0f
+            )
+        }
+        assertTrue("强力摇动不应被角速度否决", steps.any { it.triggered })
     }
 
     @Test

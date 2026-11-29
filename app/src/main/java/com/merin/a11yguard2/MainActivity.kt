@@ -188,6 +188,14 @@ class MainActivity : AppCompatActivity() {
     private val prefs get() = SvcRepo.prefs(this)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 用户主动打开 App → 清零崩溃计数（表示这次不是崩溃重启）
+        runCatching {
+            if (CrashRestartGuard.recentCount(this) > 0) {
+                Diag.log("crash", "用户手动打开 App，崩溃计数清零")
+                CrashRestartGuard.clear(this)
+            }
+        }
+
         super.onCreate(savedInstanceState)
         Diag.init(this)
         ToggleRouter.ensureDefaultMode(this)
@@ -283,7 +291,10 @@ class MainActivity : AppCompatActivity() {
         rowRefreshers.values.forEach { it() }
     }
 
-    private val stateWatcher = object : Runnable {
+    /** 上次整页重建时间，用于限流（避免 GPU 纹理堆积）。 */
+    private var lastRebuildAt = 0L
+
+        private val stateWatcher = object : Runnable {
         override fun run() {
             if (!isResumed) return
             val sig = stateSignature()
@@ -291,7 +302,9 @@ class MainActivity : AppCompatActivity() {
                 lastStateSignature = sig
                 invalidateCurrentPage()
             }
-            window.decorView.postDelayed(this, 1200)
+            // 3000ms：原来是 1200ms，实测会频繁触发整页重建，
+            // 导致 GPU 纹理（EGL mtrack）堆积到 26 MB。
+            window.decorView.postDelayed(this, 3000)
         }
     }
 
@@ -345,6 +358,19 @@ class MainActivity : AppCompatActivity() {
      * 而且能保证 100% 一致。
      */
     private fun invalidateCurrentPage() {
+        // ── 重建频率保护 ──
+        //
+        // 每次重建会丢弃整页 View 树并新建 N 个 GradientDrawable，
+        // GPU 纹理要等下一帧才释放。频繁重建会让 EGL mtrack 堆积。
+        // 实测：EGL mtrack 26 MB 对 60 个 View 来说过高。
+        //
+        // 所以强制最小间隔 2 秒。状态变化会等下一次 tick 处理，不会丢。
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastRebuildAt < 2000L) {
+            return
+        }
+        lastRebuildAt = nowMs
+
         // 保护：如果用户正在跟某个输入框/对话框交互，不要重建（会打断输入与读屏焦点）
         if (isUserInteracting()) return
 
@@ -405,7 +431,7 @@ class MainActivity : AppCompatActivity() {
             bindBackTapTest()
         }
         window.decorView.removeCallbacks(stateWatcher)
-        window.decorView.postDelayed(stateWatcher, 1200)
+        window.decorView.postDelayed(stateWatcher, 3000)
     }
 
     override fun onPause() {
@@ -438,7 +464,9 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 isClickable = true
                 isFocusable = true
-                contentDescription = "底部导航-$title"
+                // 读屏直接念名称，不要"底部导航-"前缀
+                // （用户反馈：念"底部导航-手势"太啰嗦，直接念"手势"就行）
+                contentDescription = title
                 setPadding(0, dp(8), 0, dp(8))
                 setOnClickListener { show(i) }
                 setOnLongClickListener { show(i); true }
@@ -470,6 +498,33 @@ class MainActivity : AppCompatActivity() {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             tab.addView(tv)
+            // 补上「选项卡」语义，让读屏念「手势，选项卡，第 3 个，共 6 个」
+            tab.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: android.view.accessibility.AccessibilityNodeInfo
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    runCatching {
+                        info.className = "android.widget.TabWidget"
+                        info.isSelected = (tabs.indexOf(host) == current)
+                        info.addAction(
+                            android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(
+                                android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK,
+                                "切换到$title"
+                            )
+                        )
+                        val coll = android.view.accessibility.AccessibilityNodeInfo.CollectionInfo
+                            .obtain(titles.size, 1, false,
+                                android.view.accessibility.AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE)
+                        info.setCollectionInfo(coll)
+                        val item = android.view.accessibility.AccessibilityNodeInfo.CollectionItemInfo
+                            .obtain(i, 1, 0, 1, false, (tabs.indexOf(host) == current))
+                        info.setCollectionItemInfo(item)
+                    }
+                }
+            }
+
             nav.addView(tab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
             tabs.add(tab)
         }
@@ -591,13 +646,58 @@ class MainActivity : AppCompatActivity() {
     private fun fillHomeServices() {
         val enabledBox = homeEnabled ?: return
         val pinnedBox = homePinned
-        val rows = SvcRepo.all(this, userOnly = false)
-            .filter { it.label.isNotBlank() && it.comp.contains('/') }
+
+        // ══ SvcRepo.all() 必须异步 ══
+        //
+        // 它要跑 90+ 次 IPC + 44 次 PNG 解码（loadIcon），
+        // 在主线程直接调会卡 5 秒 → ANR：
+        //   13:33:18 am_anr: Input dispatching timed out (MainActivity)
+        //   13:35:38 同上
+        //
+        // 改成：先显示"加载中"，后台查完再填。
+        enabledBox.removeAllViews()
+        pinnedBox?.removeAllViews()
+        enabledBox.addView(TextView(this).apply {
+            text = "正在读取服务…"
+            textSize = 13f
+            setTextColor(0xFF888888.toInt())
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+        })
+
+        Thread {
+            val rows = runCatching {
+                SvcRepo.all(this, userOnly = false)
+            }.getOrDefault(emptyList())
+                .filter { it.label.isNotBlank() && it.comp.contains('/') }
+
+            runOnUiThread {
+                // 界面可能已经换页/销毁，检查一下
+                if (homeEnabled !== enabledBox) return@runOnUiThread
+                fillHomeServicesWith(rows)
+            }
+        }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+    }
+
+    /** 拿到数据后填充首页（在主线程调）。 */
+    private fun fillHomeServicesWith(rows: List<SvcRow>) {
+        val enabledBox = homeEnabled ?: return
+        val pinnedBox = homePinned
         enabledBox.removeAllViews()
         pinnedBox?.removeAllViews()
 
-        val enabled = rows.filter { it.enabled }.sortedBy { it.label.lowercase() }
-        val pinned = rows.filter { !it.enabled && isPinned(it.comp, it.pkg) }.sortedBy { it.label.lowercase() }
+        // 排除我们自己的两个服务 —— 它们已由顶部大开关代表
+        //
+        // 用户反馈："无障碍守护我觉得无障碍助手这两个服务应该跟上面那个大开关显示，
+        //          不用放在下面……有点占用了两个位置。"
+        val selfComps = setOf(
+            SvcRepo.normalize(GuardA11yService.COMP),
+            SvcRepo.normalize(TapAgentService.COMP)
+        )
+        val others = rows.filter { SvcRepo.normalize(it.comp) !in selfComps }
+
+        val enabled = others.filter { it.enabled }.sortedBy { it.label.lowercase() }
+        val pinned = others.filter { !it.enabled && isPinned(it.comp, it.pkg) }
+            .sortedBy { it.label.lowercase() }
 
         if (enabled.isEmpty() && pinned.isEmpty()) {
             enabledBox.addView(TextView(this).apply {
@@ -844,10 +944,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshState() {
-        val on = SvcRepo.isEnabled(this, GuardA11yService.COMP)
-        if (::big.isInitialized) big.on = on
-        if (::big.isInitialized) big.locked = AppSettings.isLocked(this, GuardA11yService.COMP)
-        if (::summary.isInitialized) summary.text = if (on) "无障碍守护 已开启" else "无障碍守护 已关闭"
+        val guardOn = SvcRepo.isEnabled(this, GuardA11yService.COMP)
+        val tapOn = SvcRepo.isEnabled(this, TapAgentService.COMP)
+        val bothOn = guardOn && tapOn
+
+        if (::big.isInitialized) big.on = bothOn
+        if (::big.isInitialized) {
+            big.locked = AppSettings.isLocked(this, GuardA11yService.COMP) &&
+                AppSettings.isLocked(this, TapAgentService.COMP)
+        }
+        if (::summary.isInitialized) {
+            summary.text = when {
+                bothOn -> "无障碍守护 已开启"
+                !guardOn && !tapOn -> "无障碍守护 已关闭"
+                // 部分开启（一半开一半关）→ 明确说明
+                guardOn && !tapOn -> "无障碍守护 已开启（点按代理未开）"
+                else -> "无障碍守护 已开启（守护服务未开）"
+            }
+        }
         if (::routeHome.isInitialized) routeHome.text = ToggleRouter.describe(this)
         if (::routeSetting.isInitialized) routeSetting.text = ToggleRouter.describe(this)
         secureRow?.text = "授权状态：" + secureText()
@@ -857,14 +971,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onBigClick() {
-        if (SvcRepo.isEnabled(this, GuardA11yService.COMP) && AppSettings.isLocked(this, GuardA11yService.COMP)) {
+        val guardOn = SvcRepo.isEnabled(this, GuardA11yService.COMP)
+        val tapOn = SvcRepo.isEnabled(this, TapAgentService.COMP)
+        val bothOn = guardOn && tapOn
+
+        // 两个都开着、且守护被锁 → 拒绝关闭
+        if (bothOn &&
+            AppSettings.isLocked(this, GuardA11yService.COMP) &&
+            AppSettings.isLocked(this, TapAgentService.COMP)
+        ) {
             denyClose(GuardA11yService.COMP)
             return
         }
+
         if (prefs.getBoolean("confirm_before_toggle", false)) {
             MaterialAlertDialogBuilder(this)
                 .setTitle("确认切换")
-                .setMessage(if (SvcRepo.isEnabled(this, GuardA11yService.COMP)) "将关闭无障碍守护" else "将开启无障碍守护")
+                .setMessage(if (bothOn) "将关闭无障碍守护和点按代理" else "将开启无障碍守护和点按代理")
                 .setPositiveButton("确认") { _, _ -> doToggle() }
                 .setNegativeButton("取消", null)
                 .show()
@@ -873,9 +996,45 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 大开关 = 「无障碍守护」+「点按代理」的总开关。
+     *
+     * 用户要求：一开就同时开两个，一关就同时关两个。
+     * 这样首页不用再单独列出这两个服务（它们已经由大开关代表）。
+     */
     private fun doToggle() {
-        val want = !SvcRepo.isEnabled(this, GuardA11yService.COMP)
-        toggleService(GuardA11yService.COMP, want, "无障碍守护")
+        val guardOn = SvcRepo.isEnabled(this, GuardA11yService.COMP)
+        val tapOn = SvcRepo.isEnabled(this, TapAgentService.COMP)
+        val want = !(guardOn && tapOn)   // 只要不是两个都开着，就全部开启
+
+        // 记录用户意图（用于开机/崩溃后自动恢复）
+        prefs.edit().putBoolean("desired_on", want).apply()
+        prefs.edit().putBoolean("tap_desired_on", want).apply()
+        if (::summary.isInitialized) summary.text = "正在切换…"
+
+        Thread {
+            // 先切守护，再切点按代理（顺序无所谓，但都要做）
+            val wantGuard = want
+            val wantTap = want
+            val resGuard = ToggleRouter.toggle(this, GuardA11yService.COMP, wantGuard)
+            Diag.log(
+                "toggle",
+                "guard want=$wantGuard route=${resGuard.route} " +
+                    "clicked=${resGuard.clicked} verify=${resGuard.verify}"
+            )
+
+            val resTap = ToggleRouter.toggle(this, TapAgentService.COMP, wantTap)
+            Diag.log(
+                "toggle",
+                "tap want=$wantTap route=${resTap.route} " +
+                    "clicked=${resTap.clicked} verify=${resTap.verify}"
+            )
+
+            runOnUiThread {
+                afterToggle(resGuard, want, "无障碍守护")
+                refreshState()
+            }
+        }.start()
     }
 
     private fun afterToggle(res: ToggleResult, want: Boolean, label: String = "无障碍守护") {
@@ -953,7 +1112,10 @@ class MainActivity : AppCompatActivity() {
             list.removeAll { it == pkg }
         }
         prefs.edit().putString("pinned_pkgs", LegacyCodec.join(list)).apply()
-        val label = SvcRepo.all(this).firstOrNull { it.pkg == pkg }?.label ?: pkg
+        // 缓存命中时是 O(1)；未命中时这一行会慢，但置顶是低频操作
+        val label = runCatching {
+            SvcRepo.all(this).firstOrNull { it.pkg == pkg }?.label
+        }.getOrNull() ?: pkg
         Toast.makeText(this, if (pin) "已置顶：$label" else "已取消置顶：$label", Toast.LENGTH_SHORT).show()
         Diag.log("pin", "target=$pkg pinned=$pin list=${LegacyCodec.join(list)}")
         refreshState()
@@ -999,7 +1161,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun fillServices() {
         if (!::svcList.isInitialized) return
-        val rows = SvcRepo.all(this)
+
+        // 同 fillHomeServices：SvcRepo.all() 在主线程会 ANR，改异步
+        svcList.removeAllViews()
+        svcList.addView(TextView(this).apply {
+            text = "正在读取服务…"
+            textSize = 13f
+            setTextColor(0xFF888888.toInt())
+            setPadding(dp(4), dp(12), dp(4), dp(12))
+        })
+
+        val listBox = svcList
+        Thread {
+            val rows = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (svcList !== listBox) return@runOnUiThread
+                fillServicesWith(rows)
+            }
+        }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+    }
+
+    /** 拿到数据后填充服务列表（在主线程调）。 */
+    private fun fillServicesWith(allRows: List<SvcRow>) {
+        if (!::svcList.isInitialized) return
+        val rows = allRows
             .filter { it.label.isNotBlank() && it.comp.contains('/') }
             .sortedWith(
                 compareByDescending<SvcRow> { isPinned(it.comp, it.pkg) }
@@ -1737,12 +1922,15 @@ class MainActivity : AppCompatActivity() {
             AppSettings.ACT_ENSURE_MASTER to "★ 确保守护服务开启（已开则不动，崩了才拉起）"
         )
         // 逐个服务的「确保开启」
-        SvcRepo.all(this).forEach {
+        // 注意：这里 SvcRepo.all 有 3 秒缓存，通常已由首页异步填充，
+        // 命中缓存时是 O(1)。若缓存未命中会重新扫描（首次可能慢）。
+        val svcRowsForAction = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
+        svcRowsForAction.forEach {
             opts.add(AppSettings.ACT_ENSURE_PREFIX + it.comp to "确保开启：${it.label}")
         }
         // 切换类放在后面，标注"不推荐用于锁屏"
         opts.add(AppSettings.ACT_MASTER to "切换守护服务（不推荐用于锁屏）")
-        SvcRepo.all(this).forEach {
+        svcRowsForAction.forEach {
             opts.add(AppSettings.ACT_PREFIX + it.comp to "切换：${it.label}（不推荐用于锁屏）")
         }
         pickOption(title, opts, current, onPick)
@@ -2000,7 +2188,15 @@ class MainActivity : AppCompatActivity() {
                 startActivity(android.content.Intent(this, VoiceActivity::class.java))
             }.onFailure { toast("无法打开语音页：" + (it.message ?: "")) }
         }))
-        ll.addView(cardWrap(clickRow("编辑语音关键词") { editVoiceKeywords() }))
+        ll.addView(cardWrap(clickRow("语音关键词") { VoiceUi.showKeywords(this) }))
+
+        // ══ 语音识别（SpeechRecognizer，参照 TalkBack）══
+        //
+        // 这是独立于语音助手的方案：直接用 Android 官方 API 听关键词。
+        // 优势：不依赖小布/其他助手把文字显示在界面上。
+        ll.addView(cardWrap(clickRow("语音识别（不依赖语音助手）") {
+            VoiceUi.showVoiceControl(this)
+        }))
 
         // ── 助手界面触发 ──
         //
@@ -2028,7 +2224,9 @@ class MainActivity : AppCompatActivity() {
                 + "但助手必须把结果显示在屏幕上 —— 本应用是无障碍服务，能读到那段文字。"
         ))
         if (AppSettings.assistantBridgeOn(this)) {
-            ll.addView(cardWrap(clickRow("编辑要监听的助手包名") { editAssistantPkgs() }))
+            ll.addView(cardWrap(clickRow("选择要监听的语音助手") { VoiceUi.showAssistants(this) }))
+        ll.addView(cardWrap(clickRow("唤醒词：" + VoiceUi.wakeLabel(this)) { VoiceUi.showWakeWord(this); invalidateCurrentPage() }))
+        ll.addView(cardWrap(clickRow("语音诊断（看匹配结果）") { VoiceUi.showDiagnostics(this) }))
             ll.addView(hint(
                 "只在这些包名的界面里匹配关键词。默认已包含小布、小爱、vivo、"
                     + "Google 助手等。如果你的助手不在列表里，把它的包名加进去。"
@@ -2686,90 +2884,6 @@ class MainActivity : AppCompatActivity() {
         else AppSettings.aliasOf(this, comp, SvcRepo.labelOf(this, comp))
 
     /**
-     * 改名对话框。
-     *
-     * 给无障碍服务起中文别名（比如「一号」「二号」），因为语音识别对英文服务名
-     * 的准确率很低，改成短中文名之后说「开启一号」就能稳定命中。
-     */
-    /**
-     * 编辑语音关键词。
-     *
-     * 用多行文本框而不是逐条列表：关键词可能很多（每个服务至少四条），
-     * 逐条增删太繁琐；一次性编辑整块文本最快，也方便复制备份。
-     */
-    /** 编辑要监听的助手包名。 */
-    private fun editAssistantPkgs() {
-        val box = EditText(this).apply {
-            setText(AppSettings.assistantPkgsRaw(this@MainActivity))
-            hint = "com.heytap.speechassist"
-            setSingleLine(false)
-            minLines = 6
-            gravity = android.view.Gravity.TOP or android.view.Gravity.START
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            textSize = 13f
-            typeface = android.graphics.Typeface.MONOSPACE
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle("要监听的助手包名")
-            .setMessage(
-                "每行一个包名。留空并保存 = 恢复默认列表。\n\n"
-                    + "常用：\n"
-                    + "com.heytap.speechassist（OPPO 小布）\n"
-                    + "com.miui.voiceassist（小米小爱）\n"
-                    + "com.vivo.abe（vivo）\n"
-                    + "com.google.android.googlequicksearchbox（Google）"
-            )
-            .setView(box)
-            .setPositiveButton("保存") { _, _ ->
-                AppSettings.setAssistantPkgsRaw(this, box.text.toString())
-                AssistantBridge.invalidatePkgCache()
-                toast("已保存 ${AppSettings.assistantPkgs(this).size} 个包名")
-            }
-            .setNeutralButton("恢复默认") { _, _ ->
-                AppSettings.setAssistantPkgsRaw(this, "")
-                AssistantBridge.invalidatePkgCache()
-                toast("已恢复默认")
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-        private fun editVoiceKeywords() {
-        val box = EditText(this).apply {
-            setText(AppSettings.voiceKeywordsRaw(this@MainActivity))
-            hint = "开启解说|ensure:com.pkg/com.pkg.Service"
-            setSingleLine(false)
-            minLines = 8
-            gravity = android.view.Gravity.TOP or android.view.Gravity.START
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            textSize = 13f
-            typeface = android.graphics.Typeface.MONOSPACE
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle("语音关键词")
-            .setMessage(
-                "每行一条「关键词|动作」，例如：\n"
-                    + "开启解说|ensure:com.nirenr.talkman/...TalkManAccessibilityService\n"
-                    + "关闭解说|com.nirenr.talkman/...TalkManAccessibilityService\n\n"
-                    + "留空并保存 = 恢复默认"
-            )
-            .setView(box)
-            .setPositiveButton("保存") { _, _ ->
-                AppSettings.setVoiceKeywordsRaw(this, box.text.toString())
-                AppSettings.invalidateKeywordCache()
-                val n = AppSettings.voiceKeywords(this).size
-                toast("已保存 $n 条关键词")
-            }
-            .setNeutralButton("恢复默认") { _, _ ->
-                AppSettings.setVoiceKeywordsRaw(this, "")
-                AppSettings.invalidateKeywordCache()
-                toast("已恢复默认关键词")
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    /**
      * 粘贴授权命令的窗口。
      *
      * 支持的交互：
@@ -3035,9 +3149,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pickTarget(title: String, current: String, onPick: (String) -> Unit) {
-        val opts = mutableListOf("" to "未设置")
-        SvcRepo.all(this).forEach { opts.add(it.comp to it.label) }
-        pickOption(title, opts, current, onPick)
+        // 异步查服务列表，避免主线程 ANR
+        Thread {
+            val rows = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val opts = mutableListOf("" to "未设置")
+                rows.forEach { opts.add(it.comp to it.label) }
+                pickOption(title, opts, current, onPick)
+            }
+        }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
     }
 
     // ---------- 工具 ----------
