@@ -105,6 +105,23 @@ object ToggleRouter {
             }
             last = res
         }
+        // ── 所有路由都失败：分析原因 ──
+        //
+        // 踩过的坑：「菜单」关键词指向
+        //   com.google.android.marvin.talkback/...AccessibilityMenuService
+        // 但该包里没有这个服务（真实实现在 com.android.systemui）。
+        // 三条路由全部失败，用户只看到"失败 3"，完全不知道原因。
+        //
+        // 现在：失败时检查组件是否真实存在，给出明确提示。
+        val exists = runCatching { SvcRepo.compExists(ctx, comp) }.getOrDefault(true)
+        if (!exists) {
+            Diag.log("route", "组件不存在: $comp —— 关键词表里这条是错的")
+            return ToggleResult(
+                "invalid", comp, false, false, false,
+                "这个服务在本机不存在。可能是关键词表里写错了组件名，请删除后重新添加。"
+            )
+        }
+
         return last ?: ToggleResult("none", comp, false, false, false, "无可用执行方式")
     }
 

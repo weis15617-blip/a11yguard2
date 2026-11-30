@@ -188,6 +188,34 @@ class MainActivity : AppCompatActivity() {
     private val prefs get() = SvcRepo.prefs(this)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // ══ 持续聆听：双保险启动 ══
+        //
+        // GuardService.onCreate 里也有一段，但实测有时不生效
+        // （可能是系统以 START_STICKY 拉起时走了不同路径）。
+        // 这里再检查一次，延迟 5 秒等界面稳定。
+        runCatching {
+            if (AppSettings.voiceAlwaysListen(this) && VoskRecognizer.modelReady(this)) {
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (!VoskRecognizer.listening) {
+                        Thread {
+                            runCatching {
+                                if (VoskRecognizer.loadModel(applicationContext)) {
+                                    VoskRecognizer.onText = { text ->
+                                        AssistantBridge.matchRecognizedText(text) { kw, action ->
+                                            Diag.log("vosk", "执行 $kw → $action")
+                                            Triggers.runAction(applicationContext, action, "vosk")
+                                        }
+                                    }
+                                    val ok = VoskRecognizer.start(applicationContext)
+                                    Diag.log("vosk", "MainActivity 拉起持续聆听: $ok")
+                                }
+                            }
+                        }.start()
+                    }
+                }, 5000L)
+            }
+        }
+
         // 用户主动打开 App → 清零崩溃计数（表示这次不是崩溃重启）
         runCatching {
             if (CrashRestartGuard.recentCount(this) > 0) {
@@ -984,11 +1012,19 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (prefs.getBoolean("confirm_before_toggle", false)) {
+        // ══ 只在「关闭」时二次确认 ══
+        //
+        // 用户要求："只在关闭时确认"
+        //
+        // 原因：误关比误开严重
+        //   · 误关 → 无障碍守护停了，读屏可能受影响
+        //   · 误开 → 没什么损失（服务多跑一个）
+        val confirmOff = prefs.getBoolean("confirm_before_toggle", false)
+        if (bothOn && confirmOff) {
             MaterialAlertDialogBuilder(this)
-                .setTitle("确认切换")
-                .setMessage(if (bothOn) "将关闭无障碍守护和点按代理" else "将开启无障碍守护和点按代理")
-                .setPositiveButton("确认") { _, _ -> doToggle() }
+                .setTitle("确认关闭")
+                .setMessage("将关闭「无障碍守护」和「点按代理」。\n\n关闭后本应用不再守护无障碍服务。")
+                .setPositiveButton("确认关闭") { _, _ -> doToggle() }
                 .setNegativeButton("取消", null)
                 .show()
         } else {
@@ -2137,7 +2173,7 @@ class MainActivity : AppCompatActivity() {
 
         ll.addView(sectionTitle("防误触"))
         val sw = MaterialSwitch(this).apply {
-            text = "切换前二次确认"
+            text = "关闭前二次确认"
             textSize = 14f
             setTextColor(Color.parseColor(TEXT))
             isChecked = prefs.getBoolean("confirm_before_toggle", false)
@@ -2178,64 +2214,19 @@ class MainActivity : AppCompatActivity() {
 
         // ══════════ 语音控制 ══════════
         ll.addView(sectionTitle("语音控制"))
-        ll.addView(hint(
-            "把本应用设为系统「辅助应用」后，长按 Home 键（或原来的语音助手手势）"
-                + "就能唤起语音页，说关键词即可切换服务。"
-        ))
-
-        ll.addView(cardWrap(clickRow("打开语音控制页") {
-            runCatching {
-                startActivity(android.content.Intent(this, VoiceActivity::class.java))
-            }.onFailure { toast("无法打开语音页：" + (it.message ?: "")) }
-        }))
         ll.addView(cardWrap(clickRow("语音关键词") { VoiceUi.showKeywords(this) }))
 
         // ══ 语音识别（SpeechRecognizer，参照 TalkBack）══
         //
         // 这是独立于语音助手的方案：直接用 Android 官方 API 听关键词。
         // 优势：不依赖小布/其他助手把文字显示在界面上。
-        ll.addView(cardWrap(clickRow("语音识别（不依赖语音助手）") {
+        // ══ 语音识别（Vosk 离线，不依赖任何语音助手）══
+        ll.addView(cardWrap(clickRow("语音识别（离线，不依赖助手）") {
             VoiceUi.showVoiceControl(this)
         }))
-
-        // ── 助手界面触发 ──
-        //
-        // 国内环境下这是最实用的一条路：不依赖识别器能否联网，
-        // 只要手机的语音助手本身能用，就能通过它的界面读关键词。
-        val assistSw = MaterialSwitch(this).apply {
-            text = "用系统语音助手触发"
-            textSize = 14f
-            setTextColor(Color.parseColor(TEXT))
-            isChecked = AppSettings.assistantBridgeOn(this@MainActivity)
-            isFocusable = true
-            setOnCheckedChangeListener { _, v ->
-                AppSettings.setAssistantBridgeOn(this@MainActivity, v)
-                Diag.log("setting", "assistant_bridge=$v")
-                window.decorView.post { invalidateCurrentPage() }
-            }
-        }
-        ll.addView(cardWrap(assistSw))
-        ll.addView(hint(
-            "开启后，对手机自带的语音助手说关键词（如「关闭解说」），"
-                + "本应用会读取助手界面上出现的文字并执行切换。"
-        ))
-        ll.addView(hint(
-            "原理：Android 不允许第三方直接拿助手的识别结果，"
-                + "但助手必须把结果显示在屏幕上 —— 本应用是无障碍服务，能读到那段文字。"
-        ))
-        if (AppSettings.assistantBridgeOn(this)) {
-            ll.addView(cardWrap(clickRow("选择要监听的语音助手") { VoiceUi.showAssistants(this) }))
-        ll.addView(cardWrap(clickRow("唤醒词：" + VoiceUi.wakeLabel(this)) { VoiceUi.showWakeWord(this); invalidateCurrentPage() }))
-        ll.addView(cardWrap(clickRow("语音诊断（看匹配结果）") { VoiceUi.showDiagnostics(this) }))
-            ll.addView(hint(
-                "只在这些包名的界面里匹配关键词。默认已包含小布、小爱、vivo、"
-                    + "Google 助手等。如果你的助手不在列表里，把它的包名加进去。"
-            ))
-        }
-        ll.addView(hint(
-            "格式：每行一条「关键词|动作」。动作可以是组件名（切换）"
-                + "或 ensure:组件名（确保开启）。识别不准时多写几个同义词。"
-        ))
+        ll.addView(cardWrap(clickRow("唤醒词：" + VoiceUi.wakeLabel(this)) {
+            VoiceUi.showWakeWord(this); invalidateCurrentPage()
+        }))
 
         ll.addView(cardWrap(selectorRow("更新源", updateSourceLabel()) {
             editUpdateSource()
@@ -2247,9 +2238,9 @@ class MainActivity : AppCompatActivity() {
                 + "检查更新是本应用唯一联网的功能，可以完全关闭；不上传任何信息。"
         ))
 
-        ll.addView(sectionTitle("旧数据兼容"))
-        ll.addView(cardWrap(clickRow("导入旧版数据") { showImportDialog() }))
-        ll.addView(cardWrap(clickRow("导出旧版数据") { showExportDialog() }))
+        ll.addView(sectionTitle("备份与恢复"))
+        ll.addView(cardWrap(clickRow("导出备份") { showBackupExport() }))
+        ll.addView(cardWrap(clickRow("导入备份") { showBackupImport() }))
         return ScrollView(this).apply { addView(ll) }
     }
 
@@ -2390,7 +2381,149 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun showImportDialog() {
+    // ──────────────────────────────────────────────────────────────
+    // 备份与恢复
+    // ──────────────────────────────────────────────────────────────
+
+    /**
+     * 导出全部设置。
+     *
+     * 复制到剪贴板（可直接发给别人/存微信），同时可选保存成文件。
+     */
+    private fun showBackupExport() {
+        val json = runCatching { BackupCodec.export(this) }
+            .getOrElse {
+                toast("导出失败：${it.message}")
+                return
+            }
+
+        // 复制到剪贴板
+        runCatching {
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm.setPrimaryClip(ClipData.newPlainText("a11yguard2-backup", json))
+            toast("已复制到剪贴板（${json.length} 字符）")
+        }
+
+        val lines = json.lines().size
+        MaterialAlertDialogBuilder(this)
+            .setTitle("备份已复制")
+            .setMessage(
+                "共 ${lines} 行、${json.length} 字符，已复制到剪贴板。\n\n" +
+                    "你可以粘贴到微信收藏、备忘录、或任何文本工具保存。\n\n" +
+                    "换手机 / 重装后，用「导入备份」贴回来即可恢复全部设置。"
+            )
+            .setPositiveButton("保存到文件") { _, _ -> saveBackupToFile(json) }
+            .setNeutralButton("预览", { _, _ ->
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("备份内容")
+                    .setMessage(json.take(2000))
+                    .setPositiveButton("关闭", null)
+                    .show()
+            })
+            .setNegativeButton("好了", null)
+            .show()
+
+        Diag.log("backup", "导出 ${json.length} 字符")
+    }
+
+    /** 把备份存到公共下载目录。 */
+    private fun saveBackupToFile(json: String) {
+        runCatching {
+            val dir = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS
+            )
+            dir.mkdirs()
+            val name = "a11yguard2-backup-" +
+                java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.CHINA)
+                    .format(java.util.Date()) + ".json"
+            val f = java.io.File(dir, name)
+            f.writeText(json)
+            toast("已保存：Download/$name")
+            Diag.log("backup", "保存到 $name")
+        }.onFailure {
+            toast("保存失败：${it.message}")
+        }
+    }
+
+    /**
+     * 导入备份。
+     *
+     * 支持两种方式：
+     *   ① 从剪贴板读（最方便）
+     *   ② 手动粘贴
+     */
+    private fun showBackupImport() {
+        // 先尝试从剪贴板读
+        val clip = runCatching {
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+        }.getOrDefault("")
+
+        val et = EditText(this).apply {
+            hint = "粘贴备份内容（JSON）"
+            setTextColor(Color.parseColor(TEXT))
+            setHintTextColor(Color.parseColor(SUB))
+            minLines = 8
+            maxLines = 12
+            if (clip.contains("a11yguard2") && clip.contains("prefs")) {
+                setText(clip)
+                // 光标放到末尾，避免用户改动
+                setSelection(clip.length)
+            }
+        }
+
+        val preview = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor(SUB))
+            setPadding(0, dp(8), 0, 0)
+            text = if (clip.contains("a11yguard2")) {
+                "已从剪贴板读取：\n" + BackupCodec.summary(clip)
+            } else {
+                "剪贴板里没有备份，请手动粘贴"
+            }
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            addView(et)
+            addView(preview)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("导入备份")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("导入") { _, _ ->
+                val data = et.text.toString().trim()
+                if (data.isEmpty()) {
+                    toast("没有内容")
+                    return@setPositiveButton
+                }
+                // 二次确认（会覆盖现有设置）
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("确认覆盖")
+                    .setMessage(
+                        "导入会**覆盖当前的语音关键词、唤醒词、手势设置等全部配置**。\n\n" +
+                            "确定继续？"
+                    )
+                    .setPositiveButton("确定导入") { _, _ ->
+                        val (ok, msg) = BackupCodec.import(this, data)
+                        toast(msg)
+                        Diag.log("backup", "导入 $ok: $msg")
+                        if (ok) {
+                            // 重建 grammar，让新关键词生效
+                            runCatching { VoskRecognizer.rebuildGrammar(this) }
+                            invalidateCurrentPage()
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+        private fun showImportDialog() {
         val et = EditText(this).apply {
             hint = "粘贴旧版 a11ytool.xml 内容（含 locked_comps / pinned_pkgs）"
             setTextColor(Color.parseColor(TEXT))
@@ -2593,9 +2726,7 @@ class MainActivity : AppCompatActivity() {
             cfg.appendLine("敲击目标: ${AppSettings.backTapTarget(this)}")
             cfg.appendLine()
             cfg.appendLine("── 语音 ──")
-            cfg.appendLine("助手桥接开关: ${AppSettings.assistantBridgeOn(this)}")
-            cfg.appendLine("关键词条数: ${AppSettings.voiceKeywords(this).size}")
-            cfg.appendLine("监听助手数: ${runCatching { AssistantBridge.discoverAssistantPkgs(this).size }.getOrDefault(-1)}")
+                cfg.appendLine("关键词条数: ${AppSettings.voiceKeywords(this).size}")
             cfg.appendLine()
             cfg.appendLine("── 统计 ──")
             cfg.appendLine(AppSettings.statsLine(this))
@@ -3031,7 +3162,7 @@ class MainActivity : AppCompatActivity() {
         }
         MaterialAlertDialogBuilder(this)
             .setTitle("给「$fallback」起个名字")
-            .setMessage("语音助手里说这个名字就能开关它。留空则恢复原名。")
+            .setMessage("说这个名字就能开关它。留空则恢复原名。")
             .setView(box)
             .setPositiveButton("保存") { _, _ ->
                 AppSettings.setAlias(this, comp, box.text.toString())

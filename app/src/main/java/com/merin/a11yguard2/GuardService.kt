@@ -110,6 +110,35 @@ class GuardService : Service() {
         }
         goForeground()
         BackTapRuntime.acquire(this, BackTapRuntime.OWNER_FGS)
+
+        // 屏幕状态监听：锁屏时停止语音识别（省电）
+        runCatching { ScreenStateWatcher.start(this) }
+
+        // ══ 持续聆听：应用启动后自动开 Vosk ══
+        //
+        // 延迟 3 秒：等无障碍服务、悬浮窗、ANR 修复都就绪，
+        // 避免和它们抢 CPU（Vosk 加载模型要 1-2 秒）。
+        if (AppSettings.voiceAlwaysListen(this) && VoskRecognizer.modelReady(this)) {
+            Diag.log("vosk", "持续聆听已开启 → 3 秒后自动启动")
+            handler.postDelayed({
+                Thread {
+                    runCatching {
+                        if (!VoskRecognizer.listening) {
+                            if (VoskRecognizer.loadModel(this)) {
+                                VoskRecognizer.onText = { text ->
+                                    AssistantBridge.matchRecognizedText(text) { kw, action ->
+                                        Diag.log("vosk", "执行 $kw → $action")
+                                        Triggers.runAction(this, action, "vosk")
+                                    }
+                                }
+                                val ok = VoskRecognizer.start(this)
+                                Diag.log("vosk", "持续聆听启动: $ok")
+                            }
+                        }
+                    }
+                }.start()
+            }, 3000L)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -154,6 +183,9 @@ class GuardService : Service() {
     }
 
     override fun onDestroy() {
+
+        // 停止屏幕状态监听
+        runCatching { ScreenStateWatcher.stop() }
         handler.removeCallbacks(tick)
         BackTapRuntime.release(this, BackTapRuntime.OWNER_FGS)
         observer?.let { runCatching { contentResolver.unregisterContentObserver(it) } }

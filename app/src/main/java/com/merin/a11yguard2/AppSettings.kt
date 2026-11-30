@@ -457,8 +457,21 @@ object AppSettings {
      *   · 多人/多设备区分
      *   · 固定短词的语音识别准确率高，能帮带出后面的关键词
      */
-    fun voiceWakeWord(ctx: Context): String =
-        p(ctx).getString("voice_wake_word", "").orEmpty().trim()
+    /**
+     * 前置唤醒词。
+     *
+     * 强制启用 —— 用户要求"必须要加前置关键词，要不然很容易被误启动"。
+     *
+     * 默认「小护」，可以说「小护解说」才触发。
+     * 用户可以在界面里改成别的词（如「小金」「大黄」），但不能关闭。
+     */
+    fun voiceWakeWord(ctx: Context): String {
+        val v = p(ctx).getString("voice_wake_word", "").orEmpty().trim()
+        return v.ifEmpty { DEFAULT_WAKE_WORD }
+    }
+
+    /** 唤醒词默认值。 */
+    const val DEFAULT_WAKE_WORD = "小护"
 
     // ══════════ 口令单条启用/禁用 ══════════
     //
@@ -490,7 +503,9 @@ object AppSettings {
 
     /** 魔法词是否启用（默认关）。 */
     fun voiceWakeEnabled(ctx: Context): Boolean =
-        p(ctx).getBoolean("voice_wake_enabled", false)
+        // 强制启用：必须说"唤醒词+关键词"才触发，防止误启动。
+        // 用户要求："关键词必须要加前置关键词，要不然很容易被误启动。"
+        true
 
     fun setVoiceWakeEnabled(ctx: Context, on: Boolean) {
         p(ctx).edit().putBoolean("voice_wake_enabled", on).commit()
@@ -639,7 +654,48 @@ object AppSettings {
     const val ACT_OFF_PREFIX = "off:"
 
 
-    /** 是否启用「1x1 透明悬浮窗保活」（参照 GKD）。默认开启。 */
+    // ══════════ 语音识别方式（新架构）══════════
+    //
+    // 旧方案「读屏拦截语音助手」已移除（依赖助手显示文字，实测不可靠）。
+    // 现在只有 Vosk 离线识别。
+
+    /**
+     * 持续聆听：开启后麦克风一直开着，随时说关键词。
+     * 关闭：靠手势/悬浮按钮唤醒一次，说完自动关（省电）。
+     *
+     * 默认关闭 —— 持续听麦克风耗电明显，用户应自己选。
+     */
+    fun voiceAlwaysListen(ctx: Context): Boolean =
+        // 默认开启：App 启动后自动开始语音识别。
+        //
+        // 为什么改默认值：
+        //   原来默认 false，用户装完说"语音唤醒不行了"——
+        //   实际是开关没开。改成 true 后开箱即用。
+        //
+        // 耗电已经优化过：
+        //   · 锁屏自动停止（睡觉零耗电）
+        //   · 静音喂全 0 数据（CPU 2-11%）
+        //   · grammar 只 10 个词
+        //
+        // 觉得耗电可以在设置里关掉，改用手势唤醒。
+        p(ctx).getBoolean("voice_always_listen", true)
+
+    fun setVoiceAlwaysListen(ctx: Context, on: Boolean) {
+        p(ctx).edit().putBoolean("voice_always_listen", on).commit()
+    }
+
+    /**
+     * 语音唤醒手势（复用现有的手势系统）。
+     * 空 = 未设置。
+     */
+    fun voiceGesture(ctx: Context): String =
+        p(ctx).getString("voice_gesture", "").orEmpty()
+
+    fun setVoiceGesture(ctx: Context, gesture: String) {
+        p(ctx).edit().putString("voice_gesture", gesture.trim()).commit()
+    }
+
+        /** 是否启用「1x1 透明悬浮窗保活」（参照 GKD）。默认开启。 */
     fun keepAliveOverlayOn(ctx: Context): Boolean =
         p(ctx).getBoolean("keepalive_overlay_on", true)
 

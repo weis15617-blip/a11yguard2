@@ -8,12 +8,22 @@ android {
     compileSdk = 36
 
     defaultConfig {
+        // 只保留中文和英文资源，砍掉其他语言（省 0.5-1 MB）
+        // 本应用只面向中文用户，其他语言资源纯属浪费。
+        resourceConfigurations += listOf("zh", "zh-rCN", "zh-rTW", "en")
+
+        // 只打包 arm64-v8a：省掉 armeabi-v7a / x86 / x86_64 的 native 库
+        // Vosk 每个 ABI 约 3-4 MB，只留一个能省 8-10 MB
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
         applicationId = "com.merin.a11yguard2"
         minSdk = 26
         targetSdk = 34
         // 3.0.0：新增语音控制（系统辅助应用+自定义关键词）；修重命名不刷新；震动改预定义效果
-        versionCode = 12320
-        versionName = "3.3.2"
+        versionCode = 12321
+        versionName = "3.4.0"
 
         // ── 内置更新源（编译期注入）──
         //
@@ -45,6 +55,9 @@ android {
             //
             // 打开之后 Kotlin 标准库、AndroidX 里没用到的分支会被裁掉，
             // 类名缩短，通常能省 25-40%。
+            // PNG 优化（默认已开，显式声明）
+            isCrunchPngs = true
+
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -69,16 +82,17 @@ android {
 
     // 离线语音模型的 fst/mdl 是二进制文件，AAPT 默认会压缩它们，
     // 导致运行时按字节流读取失败（模型需要随机访问）。这里排除掉。
-    androidResources {
-        noCompress += listOf("mdl", "fst", "int", "dubm", "ie", "mat", "conf", "stats")
-    }
-
     // ── 打包排除 ──
     //
     // adb-kt 依赖 BouncyCastle 做 TLS 1.3 + SPAKE2（bcpkix/bctls/bcutil/bcprov），
     // 这四个 jar 都带 META-INF/LICENSE.md，不排除会报 "4 files found with path"。
     // 这些只是许可证文本，不影响运行。
     packaging {
+        // APK 对齐优化（加载更快）
+        jniLibs {
+            useLegacyPackaging = false
+        }
+
         resources {
             excludes += setOf(
                 "META-INF/LICENSE.md",
@@ -121,6 +135,11 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     // RecyclerView：长列表（服务列表）替代 ScrollView + 线性堆叠
     implementation("androidx.recyclerview:recyclerview:1.3.2")
+
+    // 离线语音识别（Vosk，Apache 2.0）
+    // APK 只带库（~12MB），语言模型首次运行时下载到应用私有目录，
+    // 避免 APK 变成 54MB。见 VoskRecognizer.kt。
+    implementation("com.alphacephei:vosk-android:0.3.47")
 
     testImplementation("junit:junit:4.13.2")
 }

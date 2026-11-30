@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.widget.Toast
 import android.view.ViewGroup
 import android.widget.CheckBox
 import android.widget.EditText
@@ -233,7 +234,7 @@ object VoiceUi {
                             .setMessage(
                                 "只改这里显示的名字，不影响实际服务。\n" +
                                     "留空 = 恢复系统应用名。\n\n" +
-                                    "和「选择要监听的语音助手」里的名字是同一个。"
+                                    "只改显示名，不影响实际服务。"
                             )
                             .setView(eb)
                             .setPositiveButton("保存") { _, _ ->
@@ -500,143 +501,6 @@ object VoiceUi {
     // 选择要监听的助手
     // ══════════════════════════════════════════════════════════════
 
-    /**
-     * 选择要监听的语音助手 —— 勾选列表，显示应用名和图标。
-     */
-    fun showAssistants(activity: android.app.Activity) {
-        val c = activity
-        val candidates = runCatching {
-            AssistantBridge.listAssistantCandidates(c)
-        }.getOrDefault(emptyList())
-
-        if (candidates.isEmpty()) {
-            AlertDialog.Builder(c)
-                .setTitle("没找到语音助手")
-                .setMessage(
-                    "本机没扫到可用的语音助手或输入法。\n\n" +
-                        "你可以先装一个（小布、小爱、讯飞语记），" +
-                        "或者用输入法自带的语音输入。"
-                )
-                .setPositiveButton("知道了", null)
-                .show()
-            return
-        }
-
-        val current = AppSettings.assistantPkgs(c).toSet()
-        val checks = ArrayList<CheckBox>()
-        val ll = LinearLayout(c).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(c, 18), dp(c, 10), dp(c, 18), dp(c, 10))
-        }
-
-        candidates.forEach { e ->
-            lateinit var cb: CheckBox
-            cb = CheckBox(c).apply {
-                text = e.label
-                textSize = 15f
-                setTextColor(Color.parseColor(C_TEXT))
-                isChecked = current.contains(e.pkg)
-                setPadding(0, dp(c, 10), 0, dp(c, 10))
-                contentDescription = "${e.label}，${if (isChecked) "已选中" else "未选中"}"
-                // 长按 → 改名字 / 看包名
-                setOnLongClickListener {
-                    AlertDialog.Builder(c)
-                        .setTitle(e.label)
-                        .setItems(arrayOf("修改显示名称", "查看包名")) { _, which ->
-                            when (which) {
-                                0 -> {
-                                    val eb = EditText(c).apply {
-                                        setText(AppSettings.assistantAliases(c)[e.pkg] ?: e.label)
-                                        hint = "想叫什么就写什么，比如「天坦」"
-                                        textSize = 16f
-                                        setSingleLine(true)
-                                    }
-                                    AlertDialog.Builder(c)
-                                        .setTitle("修改显示名称")
-                                        .setMessage(
-                                            "只改这个列表里显示的名字，不影响包名。\n" +
-                                                "留空 = 恢复应用原名。"
-                                        )
-                                        .setView(eb)
-                                        .setPositiveButton("保存") { _, _ ->
-                                            val name = eb.text.toString().trim()
-                                            AppSettings.setAssistantAlias(c, e.pkg, name)
-                                            AssistantBridge.invalidatePkgCache()
-                                            // 立即更新界面显示（之前只提示，界面不变 → 用户以为没生效）
-                                            val shown = name.ifEmpty {
-                                                runCatching {
-                                                    val pm = c.packageManager
-                                                    pm.getApplicationLabel(
-                                                        pm.getApplicationInfo(e.pkg, 0)
-                                                    ).toString()
-                                                }.getOrDefault(e.pkg)
-                                            }
-                                            cb.text = shown
-                                            cb.contentDescription =
-                                                "$shown，${if (cb.isChecked) "已选中" else "未选中"}"
-                                            toast(c, "已改名为「$shown」")
-                                        }
-                                        .setNegativeButton("取消", null)
-                                        .show()
-                                }
-                                1 -> toast(c, e.pkg)
-                            }
-                        }
-                        .show()
-                    true
-                }
-            }
-            e.icon?.let { d ->
-                val s = dp(c, 24)
-                d.setBounds(0, 0, s, s)
-                cb.setCompoundDrawables(d, null, null, null)
-                cb.compoundDrawablePadding = dp(c, 12)
-            }
-            checks.add(cb)
-            ll.addView(cb)
-        }
-
-        val scroll = ScrollView(c).apply {
-            addView(ll)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(c, 420)
-            )
-        }
-
-        AlertDialog.Builder(c)
-            .setTitle("选择要监听的语音助手")
-            .setMessage("勾上的才会读屏匹配。长按可改名字。找不到某个 App？用「更多」→ 搜索。")
-            .setView(scroll)
-            .setPositiveButton("保存") { _, _ ->
-                val picked = candidates.filterIndexed { i, _ -> checks[i].isChecked }
-                    .map { it.pkg }
-                if (picked.isEmpty()) {
-                    AppSettings.setAssistantPkgsRaw(c, "")
-                    AssistantBridge.invalidatePkgCache()
-                    toast(c, "一个都没勾，使用自动发现")
-                } else {
-                    AppSettings.setAssistantPkgsRaw(c, picked.joinToString("\n"))
-                    AssistantBridge.invalidatePkgCache()
-                    toast(c, "已选 ${picked.size} 个")
-                }
-            }
-            .setNeutralButton("更多") { _, _ ->
-                AlertDialog.Builder(c)
-                    .setTitle("更多操作")
-                    .setItems(arrayOf("搜索本机应用", "全部选中", "全部取消")) { _, which ->
-                        when (which) {
-                            0 -> showSearch(c)
-                            1 -> checks.forEach { it.isChecked = true }
-                            2 -> checks.forEach { it.isChecked = false }
-                        }
-                    }
-                    .show()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    /** 搜索本机应用加入监听。 */
     fun showSearch(activity: android.app.Activity) {
         val c = activity
         val eb = EditText(c).apply {
@@ -645,7 +509,7 @@ object VoiceUi {
             setSingleLine(true)
         }
         AlertDialog.Builder(c)
-            .setTitle("搜索语音助手")
+            .setTitle("搜索应用")
             .setMessage("从本机所有应用里找，找到后点一下加入监听。")
             .setView(eb)
             .setPositiveButton("搜索") { _, _ ->
@@ -699,45 +563,37 @@ object VoiceUi {
     /** 唤醒词设置界面。 */
     fun showWakeWord(activity: android.app.Activity) {
         val c = activity
-        val on = AppSettings.voiceWakeEnabled(c)
+        val cur = AppSettings.voiceWakeWord(c)
 
         val eb = EditText(c).apply {
-            setText(AppSettings.voiceWakeWord(c))
-            hint = "比如：小护、12345（留空表示不用）"
+            setText(cur)
+            hint = "比如「小护」「小金」「大黄」"
             textSize = 16f
             setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT
         }
 
         AlertDialog.Builder(c)
-            .setTitle("唤醒词")
+            .setTitle("前置唤醒词")
             .setMessage(
-                "设了之后必须先说这个词，后面的关键词才生效。\n\n" +
-                    "举例：设成「12345」\n" +
-                    "  ✓ 「12345启动解说」→ 触发\n" +
-                    "  ✗ 「启动解说」    → 不触发\n\n" +
-                    "好处：\n" +
-                    "· 日常对话里出现「启动」不会误触发\n" +
-                    "· 固定短词识别率高，能帮带出后面的词\n\n" +
-                    "留空 = 不需要唤醒词。"
+                "必须先说唤醒词，再说服务名，才会切换。\n\n" +
+                    "例：唤醒词是「$cur」→ 说「${cur}解说」\n\n" +
+                    "这样才能防止日常说话误触发。\n" +
+                    "留空 = 恢复默认「${AppSettings.DEFAULT_WAKE_WORD}」。"
             )
             .setView(eb)
-            .setPositiveButton(if (on) "保存" else "保存并启用") { _, _ ->
+            .setPositiveButton("保存") { _, _ ->
                 val w = eb.text.toString().trim()
-                if (w.isEmpty()) {
-                    AppSettings.setVoiceWakeEnabled(c, false)
-                    toast(c, "没填词，唤醒词已关闭")
-                } else {
-                    AppSettings.setVoiceWakeWord(c, w)
-                    AppSettings.setVoiceWakeEnabled(c, true)
-                    toast(c, "唤醒词已启用：「$w」")
-                }
-                AppSettings.invalidateKeywordCache()
-            }
-            .setNeutralButton(if (on) "关闭唤醒词" else "保持关闭") { _, _ ->
-                AppSettings.setVoiceWakeEnabled(c, false)
-                AppSettings.invalidateKeywordCache()
-                toast(c, "唤醒词已关闭")
+                AppSettings.setVoiceWakeWord(
+                    c,
+                    w.ifEmpty { AppSettings.DEFAULT_WAKE_WORD }
+                )
+                AppSettings.setVoiceWakeEnabled(c, true)
+                VoskRecognizer.rebuildGrammar(c)
+                Toast.makeText(
+                    c,
+                    "唤醒词已设为「${AppSettings.voiceWakeWord(c)}」",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             .setNegativeButton("取消", null)
             .show()
@@ -756,145 +612,210 @@ object VoiceUi {
     fun showVoiceControl(activity: android.app.Activity) {
         val c = activity
 
-        // 权限检查
         if (androidx.core.content.ContextCompat.checkSelfPermission(
                 c, android.Manifest.permission.RECORD_AUDIO
             ) != android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
             androidx.core.app.ActivityCompat.requestPermissions(
-                c,
-                arrayOf(android.Manifest.permission.RECORD_AUDIO),
-                0x9A20
+                c, arrayOf(android.Manifest.permission.RECORD_AUDIO), 0x9A20
             )
-            toast(c, "请允许录音权限后重试")
+            toast(c, "请允许录音权限")
             return
         }
 
-        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(c)) {
-            AlertDialog.Builder(c)
-                .setTitle("没有语音识别引擎")
-                .setMessage(
-                    "系统里没有可用的语音识别服务。\n\n" +
-                        "请在「设置 → 系统 → 语言和输入法 → 语音输入」里" +
-                        "选一个语音服务。"
-                )
-                .setPositiveButton("知道了", null)
-                .show()
-            return
-        }
-
-        // ══ 识别器状态 ══
-        val engines = runCatching { VoiceRecognizer.listEngines(c) }.getOrDefault(emptyList())
-        val chosen = VoiceRecognizer.chosenEngine(c)
-
-        fun engineLabel(): String {
-            if (chosen.isEmpty()) {
-                return "默认（${engines.firstOrNull()?.label ?: "系统"}）"
-            }
-            return engines.firstOrNull { it.component == chosen }?.label
-                ?: chosen.substringAfter('/')
-        }
-
-        val statusTv = TextView(c).apply {
-            text = if (VoiceRecognizer.listening) "状态：正在听…" else "状态：未启动"
-            textSize = 15f
-            setTextColor(Color.parseColor(if (VoiceRecognizer.listening) C_GREEN else C_SUB))
-            setPadding(dp(c, 4), dp(c, 12), dp(c, 4), dp(c, 8))
-        }
-
-        val lastTv = TextView(c).apply {
-            text = "说一个关键词试试，比如「解说」"
-            textSize = 14f
-            setTextColor(Color.parseColor(C_TEXT))
-            setPadding(dp(c, 4), dp(c, 4), dp(c, 4), dp(c, 12))
-        }
+        val modelReady = runCatching { VoskRecognizer.modelReady(c) }.getOrDefault(false)
+        val alwaysListen = AppSettings.voiceAlwaysListen(c)
+        val gesture = AppSettings.voiceGesture(c)
 
         val ll = LinearLayout(c).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(c, 18), dp(c, 8), dp(c, 18), dp(c, 8))
         }
-        ll.addView(TextView(c).apply {
-            text = "用 Android 官方语音识别，不依赖小布或其他语音助手。" +
-                "启动后直接说关键词即可。"
-            textSize = 13f
-            setTextColor(Color.parseColor(C_SUB))
-            setPadding(0, dp(c, 4), 0, dp(c, 8))
-        })
-        // 识别器选择行
-        val engineRow = TextView(c).apply {
-            text = "识别器：${engineLabel()}"
+
+        // ── 模型状态（只显示状态，不响应点击，避免误触停止）──
+        val modelRow = TextView(c).apply {
+            text = if (!modelReady) {
+                "模型：未下载（41.9 MB）"
+            } else {
+                "模型：已就绪（${runCatching { VoskRecognizer.modelSizeMb(c) }.getOrDefault(0)} MB）"
+            }
             textSize = 15f
-            setTextColor(Color.parseColor(C_GREEN))
+            setTextColor(Color.parseColor(if (modelReady) C_GREEN else C_ORANGE))
             setBackgroundColor(Color.parseColor(C_CARD2))
             setPadding(dp(c, 14), dp(c, 14), dp(c, 14), dp(c, 14))
+            isClickable = false
+            isFocusable = true
+        }
+        ll.addView(modelRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(c, 8) })
+
+        // ── 模型操作按钮（下载 / 明确标注启动或停止）──
+        val actionBtn = TextView(c).apply {
+            text = when {
+                !modelReady -> "下载模型（41.9 MB）"
+                VoskRecognizer.listening -> "停止监听"
+                else -> "开始监听"
+            }
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(c, 10).toFloat()
+                setColor(Color.parseColor(if (VoskRecognizer.listening) C_ORANGE else C_GREEN))
+            }
+            gravity = Gravity.CENTER
+            setPadding(dp(c, 14), dp(c, 16), dp(c, 14), dp(c, 16))
             isClickable = true
             isFocusable = true
-            contentDescription = "选择语音识别器。当前：${engineLabel()}。点按切换。"
+            contentDescription = text
             setOnClickListener {
-                if (engines.isEmpty()) {
-                    toast(c, "没找到可用的识别器")
+                if (!modelReady) {
+                    startModelDownload(c) { text = "下载完成" }
                     return@setOnClickListener
                 }
-                val names = ArrayList<String>()
-                names.add("系统默认（不指定）")
-                engines.forEach { names.add(it.label) }
-                AlertDialog.Builder(c)
-                    .setTitle("选择语音识别器")
-                    .setMessage(
-                        "如果默认的报「错误 11」，说明它的服务器在国内不可达，" +
-                            "换一个试试。\n\n" +
-                            "本机找到 ${engines.size} 个识别服务。"
+                if (VoskRecognizer.listening) {
+                    VoskRecognizer.stop()
+                    text = "开始监听"
+                    (background as? android.graphics.drawable.GradientDrawable)?.setColor(
+                        Color.parseColor(C_GREEN)
                     )
-                    .setItems(names.toTypedArray()) { _, which ->
-                        if (which == 0) {
-                            VoiceRecognizer.setChosenEngine(c, "")
-                            toast(c, "已用系统默认")
-                        } else {
-                            val e = engines[which - 1]
-                            VoiceRecognizer.setChosenEngine(c, e.component)
-                            toast(c, "已切换到 ${e.label}")
+                    toast(c, "已停止")
+                } else {
+                    text = "启动中…"
+                    Thread {
+                        val ok = VoskRecognizer.loadModel(c)
+                        if (!ok) {
+                            c.runOnUiThread {
+                                text = "开始监听"
+                                toast(c, "模型加载失败")
+                            }
+                            return@Thread
                         }
-                        // 切换后需要重新创建识别器
-                        VoiceRecognizer.stop()
-                        text = "识别器：${engineLabel()}"
+                        val started = VoskRecognizer.start(c)
+                        c.runOnUiThread {
+                            if (started) {
+                                text = "停止监听"
+                                (background as? android.graphics.drawable.GradientDrawable)?.setColor(
+                                    Color.parseColor(C_ORANGE)
+                                )
+                                toast(c, "已开始，说关键词试试")
+                            } else {
+                                text = "开始监听"
+                                toast(c, "启动失败")
+                            }
+                        }
+                    }.start()
+                }
+            }
+        }
+        ll.addView(actionBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(c, 8) })
+
+        // ── 持续聆听开关 ──
+        val alwaysCb = CheckBox(c).apply {
+            text = "持续聆听（不按键，随时说）"
+            textSize = 15f
+            setTextColor(Color.parseColor(C_TEXT))
+            isChecked = alwaysListen
+            setPadding(0, dp(c, 10), 0, dp(c, 10))
+            setOnCheckedChangeListener { _, checked ->
+                AppSettings.setVoiceAlwaysListen(c, checked)
+                VoskRecognizer.rebuildGrammar(c)
+                toast(c, if (checked) "已开启持续聆听" else "已关闭，改用手势启动")
+            }
+        }
+        ll.addView(alwaysCb)
+
+        // ── 手势启动 ──
+        val gestureRow = TextView(c).apply {
+            text = "手势启动：" + (
+                when (gesture) {
+                    "shake" -> "摇一摇"
+                    "backtap" -> "背面双击"
+                    "volup" -> "双击上键"
+                    "voldown" -> "双击下键"
+                    "" -> "未设置"
+                    else -> gesture
+                }
+            )
+            textSize = 15f
+            setTextColor(Color.parseColor(C_SUB))
+            setPadding(dp(c, 4), dp(c, 12), dp(c, 4), dp(c, 12))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                val opts = arrayOf("摇一摇", "背面双击", "双击上键", "双击下键", "不使用")
+                val keys = arrayOf("shake", "backtap", "volup", "voldown", "")
+                AlertDialog.Builder(c)
+                    .setTitle("选择唤醒手势")
+                    .setItems(opts) { _, which ->
+                        AppSettings.setVoiceGesture(c, keys[which])
+                        text = "手势启动：" + opts[which]
+                        toast(c, "已设为${opts[which]}")
                     }
                     .setNegativeButton("取消", null)
                     .show()
             }
         }
-        ll.addView(engineRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(c, 8) })
+        ll.addView(gestureRow)
 
+        // ── 状态 ──
+        val statusTv = TextView(c).apply {
+            text = if (VoskRecognizer.listening) "状态：监听中" else "状态：未启动"
+            textSize = 14f
+            setTextColor(Color.parseColor(C_SUB))
+            setPadding(dp(c, 4), dp(c, 8), dp(c, 4), dp(c, 8))
+        }
         ll.addView(statusTv)
-        ll.addView(lastTv)
+
+        VoskRecognizer.onText = { text ->
+            c.runOnUiThread { statusTv.text = "听到：$text" }
+            AssistantBridge.matchRecognizedText(text) { kw, action ->
+                Diag.log("vosk", "执行 $kw → $action")
+                Triggers.runAction(c, action, "vosk")
+            }
+        }
+        VoskRecognizer.onState = { st ->
+            c.runOnUiThread { statusTv.text = "状态：$st" }
+        }
 
         AlertDialog.Builder(c)
             .setTitle("语音识别")
-            .setView(ll)
-            .setPositiveButton(if (VoiceRecognizer.listening) "停止" else "开始听") { _, _ ->
-                if (VoiceRecognizer.listening) {
-                    VoiceRecognizer.stop()
-                    toast(c, "已停止")
-                } else {
-                    VoiceRecognizer.onState = { st ->
-                        c.runOnUiThread {
-                            statusTv.text = "状态：$st"
-                        }
+            .setView(ScrollView(c).apply { addView(ll) })
+            .setPositiveButton("关闭", null)
+            .show()
+    }
+
+    /** 下载模型（带进度）。 */
+    private fun startModelDownload(c: android.content.Context, onDone: () -> Unit) {
+        val prog = android.app.ProgressDialog(c).apply {
+            setMessage("准备中…")
+            setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
+            setMax(100)
+            setCancelable(false)
+            show()
+        }
+        VoskRecognizer.downloadModel(
+            c,
+            onProgress = { pct, msg ->
+                (c as? android.app.Activity)?.runOnUiThread {
+                    prog.progress = pct
+                    prog.setMessage(msg)
+                }
+            },
+            onDone = { ok, err ->
+                (c as? android.app.Activity)?.runOnUiThread {
+                    runCatching { prog.dismiss() }
+                    if (ok) {
+                        onDone()
+                        toast(c, "模型已就绪")
+                    } else {
+                        toast(c, "失败：$err")
                     }
-                    VoiceRecognizer.onText = { text ->
-                        c.runOnUiThread { lastTv.text = "听到：$text" }
-                        AssistantBridge.matchRecognizedText(text) { kw, action ->
-                            Diag.log("voice", "执行 $kw → $action")
-                            Triggers.runAction(c, action, "voice")
-                        }
-                    }
-                    val ok = VoiceRecognizer.start(c)
-                    toast(c, if (ok) "开始听，说关键词试试" else "启动失败")
                 }
             }
-            .setNegativeButton("关闭", null)
-            .show()
+        )
     }
 
         // ══════════════════════════════════════════════════════════════
@@ -920,7 +841,7 @@ object VoiceUi {
             container.addView(TextView(c).apply {
                 text = "还没有捕获记录。\n\n" +
                     "用法：\n" +
-                    "1. 打开语音助手（或用输入法的语音输入）\n" +
+                    "1. 确保你已下载模型（41.9 MB）\n" +
                     "2. 说一个关键词，比如「启动解说」\n" +
                     "3. 回这里看结果\n\n" +
                     "会显示：助手显示的文字、是否命中、没命中的原因。"

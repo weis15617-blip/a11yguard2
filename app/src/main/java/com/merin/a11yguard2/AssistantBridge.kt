@@ -636,8 +636,65 @@ object AssistantBridge {
      *
      * @return 是否命中并执行
      */
-    fun matchRecognizedText(text: String, onAction: (String, String) -> Unit): Boolean {
-        val ctx = appContext ?: return false
+    /**
+     * 直接按关键词匹配并执行 —— 不再检查唤醒词。
+     *
+     * 供 Vosk 调用：Vosk 层（pickBestKeyword）已经做过唤醒词判断，
+     * 这里只需要「关键词 → 动作」的查找。
+     *
+     * 踩过的坑：原来 Vosk 传 "解说" 给 matchRecognizedText，
+     * 而它内部又要求有唤醒词 → 双重检查导致永远失败。
+     *
+     * @return 是否命中并执行
+     */
+    fun matchKeywordDirect(keyword: String, onAction: (String, String) -> Unit): Boolean {
+        val ctx = appContext
+        if (ctx == null) {
+            Diag.log("voice", "matchKeywordDirect: appContext 为 null")
+            return false
+        }
+        val k = keyword.trim().replace(" ", "").lowercase()
+        if (k.isEmpty()) return false
+
+        val disabled = AppSettings.disabledPhrases(ctx)
+        val hit = AppSettings.voiceKeywordsNormalized(ctx)
+            .firstOrNull { triple ->
+                triple.first.isNotEmpty() &&
+                    triple.first !in disabled &&
+                    (k == triple.first || k.contains(triple.first))
+            } ?: run {
+                Diag.log("voice", "matchKeywordDirect: 没找到「$keyword」")
+                return false
+            }
+
+        val phrase = hit.second
+        val action = hit.third
+        val now = System.currentTimeMillis()
+
+        // 同词冷却 2500ms（防重复触发）
+        synchronized(fireLock) {
+            val last = keywordLastAt[phrase] ?: 0L
+            if (last > 0 && now - last < 2500L) {
+                Diag.log("voice", "冷却中：$phrase（${now - last}ms）")
+                return false
+            }
+            keywordLastAt[phrase] = now
+        }
+
+        Diag.log("voice", "★命中「$phrase」→ $action")
+        lastResult = "$phrase → $action"
+        lastResultAt = now
+        runCatching { onAction(phrase, action) }
+            .onFailure { lastError = it.toString() }
+        return true
+    }
+
+        fun matchRecognizedText(text: String, onAction: (String, String) -> Unit): Boolean {
+        val ctx = appContext
+        if (ctx == null) {
+            Diag.log("voice", "matchRecognizedText: appContext 为 null，退出")
+            return false
+        }
         val t = text.trim()
         if (t.isEmpty()) return false
 
@@ -664,7 +721,7 @@ object AssistantBridge {
                     triple.first !in disabled &&
                     scan.contains(triple.first)
             } ?: run {
-                Diag.log("voice", "没匹配到关键词：${t.take(30)}")
+                Diag.log("voice", "没匹配到关键词 | 原文=${t.take(24)} | scan=${scan.take(24)}")
                 return false
             }
 
@@ -682,7 +739,7 @@ object AssistantBridge {
             keywordLastAt[phrase] = now
         }
 
-        Diag.log("voice", "命中「$phrase」→ $action")
+        Diag.log("voice", "★命中「$phrase」→ $action")
         lastResult = "$phrase → $action"
         lastResultAt = now
         runCatching { onAction(phrase, action) }

@@ -46,7 +46,22 @@ object SvcRepo {
     /** 缓存有效期。3 秒内复用，足够覆盖一次界面重建的全部调用。 */
     private const val CACHE_TTL_MS = 30000L
 
-    /** 主动让缓存失效（无障碍状态变化后调）。 */
+    /**
+     * 判断某个无障碍服务组件在本机是否真实存在。
+     *
+     * 用途：关键词表里可能残留错误的组件名（比如把 TalkBack 清单里的
+     * alias 当成真实组件）。切换失败时用它给出明确原因。
+     *
+     * 注意：用 all() 的缓存，不额外扫包。
+     */
+    fun compExists(ctx: Context, comp: String): Boolean {
+        val norm = normalize(comp)
+        return runCatching {
+            all(ctx).any { normalize(it.comp) == norm }
+        }.getOrDefault(true)
+    }
+
+        /** 主动让缓存失效（无障碍状态变化后调）。 */
     fun invalidateAll() {
         cachedAll = null
         cachedAllAt = 0L

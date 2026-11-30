@@ -18,7 +18,18 @@ object Keepalive {
     const val TASK_REQ = 2003
     const val EXTRA_BOOT = "boot_repair"
     const val EXTRA_CHECK = "self_check"
-    const val CHECK_INTERVAL_MS = 15 * 60 * 1000L
+        /**
+     * 自检间隔。
+     *
+     * 15 分钟 → 30 分钟：实测后台耗电 42 mAh/12 小时已经很省，
+     * 但自检本身会唤醒进程、写 secure settings、可能触发弹窗。
+     * 降到 30 分钟能减少一半这类操作。
+     *
+     * 代价：服务被系统杀掉后，最坏要 30 分钟才补回。
+     * 但进程被杀死时系统会立即回调 onUnbind/onDestroy，那时也会补，
+     * 所以实际恢复延迟取决于系统是否给回调。
+     */
+    const val CHECK_INTERVAL_MS = 30 * 60 * 1000L
 
     fun start(ctx: Context, boot: Boolean = false) {
         runCatching {
@@ -210,7 +221,20 @@ class TapAgentService : AccessibilityService() {
      * 只要 8 秒内收到过助手事件就保持轮询，
      * 这样其他 App 的事件不会把轮询打断。
      */
+    /** 可能弹无障碍权限确认框的系统包。 */
+    private val A11Y_POPUP_PKGS = setOf(
+        "com.oplus.safecenter", "com.oplus.security", "com.coloros.safecenter",
+        "com.android.settings", "com.android.systemui", "android",
+        "com.miui.securitycenter", "com.huawei.systemmanager",
+        "com.vivo.permissionmanager", "com.samsung.android.lool",
+        "com.hihonor.systemmanager"
+    )
+
+    /** 正在处理弹窗（防重入）。 */
     @Volatile
+    private var dismissingPopup = false
+
+        @Volatile
     private var lastAssistantEventAt = 0L
 
     /** 助手事件的有效期：8 秒内没新事件就停轮询。 */
@@ -744,6 +768,37 @@ class TapAgentService : AccessibilityService() {
 
         Diag.log("guard", "开始查找权限弹窗")
 
+        // ══ 诊断：打印所有窗口的包名 ══
+        //
+        // 弹窗找不到时，需要知道 AccessibilityService.windows 里有什么。
+        runCatching {
+            val actRoot = rootInActiveWindow
+            val actPkg = actRoot?.packageName?.toString().orEmpty()
+            Diag.log("guard", "  rootInActiveWindow = ${actPkg.ifEmpty { "(null)" }}")
+            runCatching { actRoot?.recycle() }
+
+            val ws = windows
+            Diag.log("guard", "  windows 数量 = ${ws?.size ?: 0}")
+            ws?.forEachIndexed { i, w ->
+                val r = runCatching { w.root }.getOrNull()
+                val pkg = r?.packageName?.toString().orEmpty()
+                val texts = ArrayList<String>()
+                if (r != null) {
+                    runCatching {
+                        bfsNode(r) { n ->
+                            val tx = n.text?.toString()?.trim().orEmpty()
+                            if (tx.isNotEmpty() && texts.size < 6) texts.add(tx.take(12))
+                            false
+                        }
+                    }
+                    runCatching { r.recycle() }
+                }
+                Diag.log("guard", "  win[$i] pkg=$pkg texts=${texts.joinToString("|")}")
+            }
+        }.onFailure {
+            Diag.log("guard", "  窗口诊断失败: ${it.message}")
+        }
+
         repeat(12) {
             // ── 关键改动：遍历所有窗口，不只 rootInActiveWindow ──
             //
@@ -760,7 +815,15 @@ class TapAgentService : AccessibilityService() {
             for (root in allRoots) {
                 val pkg = root.packageName?.toString().orEmpty()
                 val isSystem = sysPkgs.any { pkg == it || pkg.startsWith(it + ".") }
-                if (!isSystem) continue
+                // 放宽：不强制系统包，因为 ColorOS 弹窗可能挂在安全中心等位置。
+                // 但要有「保持开启」这类文案才点，避免误点普通界面。
+                if (!isSystem) {
+                    // 非系统包：只接受非常明确的弹窗文案组合
+                    val hasKeep = bfsNode(root) { n ->
+                        n.text?.toString()?.trim() == "保持开启"
+                    } != null
+                    if (!hasKeep) continue
+                }
 
                 val target = okTexts.firstNotNullOfOrNull { txt ->
                     bfsNode(root) { n ->
@@ -1013,6 +1076,37 @@ class TapAgentService : AccessibilityService() {
             if (isAssistant) {
                 foregroundPkg = evtPkg
                 lastAssistantEventAt = System.currentTimeMillis()
+            }
+        }
+
+        // ── 弹窗自动确认（事件驱动，最可靠）──
+        //
+        // 踩过的坑：原来只在 toggle 成功后调一次 dismissA11yConfirm()，
+        // 但 ColorOS 的弹窗是**异步延迟**出现的（写 secure settings 后
+        // 1-3 秒才弹），那时确认逻辑已经跑完了 → 弹窗留在屏幕上。
+        //
+        // 而且 GuardService 的自检/补回也会写 secure settings → 也弹窗，
+        // 那条路径完全没有确认逻辑。
+        //
+        // 现在：无障碍服务监听事件，一看到弹窗特征就点掉。
+        // 这是最可靠的时机 —— 弹窗出现的瞬间我们就能收到事件。
+        if (evtPkg in A11Y_POPUP_PKGS && !dismissingPopup) {
+            // 先看事件里有没有弹窗文案
+            val hasPopupText = event.text?.any { txt ->
+                val s = txt?.toString().orEmpty()
+                s.contains("检测到") || s.contains("获取无障碍权限") ||
+                    s.contains("保持开启") || s.contains("关闭无障碍")
+            } ?: false
+
+            if (hasPopupText) {
+                dismissingPopup = true
+                Diag.log("guard", "检测到无障碍权限弹窗（事件），自动确认")
+                // 放到事件线程处理，不阻塞主线程
+                eventHandler?.post {
+                    runCatching { dismissA11yConfirm() }
+                    android.os.SystemClock.sleep(500)
+                    dismissingPopup = false
+                }
             }
         }
 
