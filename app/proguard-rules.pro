@@ -1,45 +1,28 @@
-# a11yguard2 混淆规则
+﻿# ══════════════════════════════════════════════════════════════════
+# ONNX Runtime —— 不能被 R8 混淆
+# ══════════════════════════════════════════════════════════════════
 #
-# 原则：能删就删，但保住反射和序列化用到的名字。
+# 崩溃原因（实测）：
+#   NoSuchMethodError: no non-static method
+#   "Lai/onnxruntime/NodeInfo;.<init>(Ljava/lang/String;Lai/onnxruntime/ValueInfo;)V"
+#     at com.merin.a11yguard2.MainActivity.onCreate
+#
+# onnxruntime 的 native 层（libonnxruntime.so）通过 JNI 反射调用
+# Java 层的 NodeInfo / ValueInfo 等类。R8 混淆类名后，
+# native 找不到对应方法 → SIGABRT。
+#
+# 所以整个 ai.onnxruntime 包必须保留原名。
 
-# ── 保留行号（崩溃栈能看）──
--keepattributes SourceFile,LineNumberTable
--renamesourcefileattribute SourceFile
+-keep class ai.onnxruntime.** { *; }
+-keepclassmembers class ai.onnxruntime.** { *; }
+-keep interface ai.onnxruntime.** { *; }
 
-# ── 保留所有组件类（Manifest 里声明的）──
-# 这些类被系统按名字实例化，混淆后就找不到了。
--keep public class * extends android.app.Activity
--keep public class * extends android.app.Service
--keep public class * extends android.accessibilityservice.AccessibilityService
--keep public class * extends android.content.BroadcastReceiver
--keep public class * extends android.content.ContentProvider
--keep public class * extends android.app.Application
-
-# ── 无障碍服务：系统用类名反射创建 ──
--keep class com.merin.a11yguard2.GuardA11yService { *; }
--keep class com.merin.a11yguard2.TapAgentService { *; }
--keep class com.merin.a11yguard2.AssistantBridge { *; }
-
-# ── Shizuku（AIDL + 反射）──
--keep class rikka.shizuku.** { *; }
--keep class moe.shizuku.** { *; }
--dontwarn rikka.shizuku.**
-
-# ── View / 序列化 ──
--keepclasseswithmembers class * {
-    public <init>(android.content.Context, android.util.AttributeSet);
-}
--keepclassmembers class * implements java.io.Serializable {
-    static final long serialVersionUID;
-    private static final java.io.ObjectStreamField[] serialPersistentFields;
-    !static !transient <fields>;
-}
--keepclassmembers enum * {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
+# JNI 相关方法必须保留
+-keepclasseswithmembernames class * {
+    native <methods>;
 }
 
-# ── 关掉警告噪音 ──
--dontwarn org.jetbrains.annotations.**
--dontwarn kotlin.**
--dontwarn androidx.**
+# ══════════════════════════════════════════════════════════════════
+# 唤醒词引擎（Java，通过反射/Jackson 加载）
+# ══════════════════════════════════════════════════════════════════
+# (wakeword 包已删除)

@@ -546,7 +546,77 @@ object AppSettings {
     private var kwCacheSig: String? = null
 
     /** 取归一化好的关键词表（带缓存）。 */
-    fun voiceKeywordsNormalized(ctx: Context): List<Triple<String, String, String>> {
+    // ══════════ 唤醒词 → 服务 映射 ══════════
+    //
+    // 与 voice_keywords 的区别：
+    //   voice_keywords = 语音命令（说「解说」→ 切换解说）
+    //   voice_kw_map   = 唤醒词（说「小护」→ 切换解说）
+    //
+    // 唤醒词由 sherpa-onnx KWS 检测，检测到就直接执行映射的服务。
+    //
+    // 存储格式（每行一条）：
+    //   小护|com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService
+
+    /**
+     * 一条关键词配置。
+     *
+     * @param word    关键词文字（可改）
+     * @param comp    绑定的无障碍服务组件
+     * @param enabled 是否启用（关闭后不参与识别，但配置保留）
+     */
+    data class KwItem(val word: String, val comp: String, val enabled: Boolean = true)
+
+    /**
+     * 读取关键词配置。
+     *
+     * 存储格式（每行）：
+     *   word|comp|1    启用
+     *   word|comp|0    关闭
+     *   word|comp      旧格式，视为启用
+     */
+    fun wakeWordItems(ctx: Context): List<KwItem> {
+        val raw = p(ctx).getString("voice_kw_map", "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.lines().mapNotNull { line ->
+            val s = line.trim()
+            if (s.isEmpty()) return@mapNotNull null
+            val parts = s.split('|')
+            if (parts.size < 2) return@mapNotNull null
+            val w = parts[0].trim()
+            val c = parts[1].trim()
+            if (w.isEmpty() || c.isEmpty()) return@mapNotNull null
+            val enabled = if (parts.size >= 3) parts[2].trim() != "0" else true
+            KwItem(w, c, enabled)
+        }
+    }
+
+    /** 保存关键词配置。 */
+    fun setWakeWordItems(ctx: Context, items: List<KwItem>) {
+        val raw = items
+            .filter { it.word.isNotBlank() && it.comp.isNotBlank() }
+            .joinToString("\n") {
+                "${it.word.trim()}|${it.comp.trim()}|${if (it.enabled) "1" else "0"}"
+            }
+        p(ctx).edit().putString("voice_kw_map", raw).commit()
+    }
+
+    /** 兼容旧接口：只取启用的词 → 组件。 */
+    fun wakeWordMap(ctx: Context): List<Pair<String, String>> =
+        wakeWordItems(ctx).filter { it.enabled }.map { it.word to it.comp }
+
+    /** 兼容旧接口：保存（全部视为启用）。 */
+    fun setWakeWordMap(ctx: Context, items: List<Pair<String, String>>) {
+        setWakeWordItems(ctx, items.map { KwItem(it.first, it.second, true) })
+    }
+
+    /** 按唤醒词查对应组件列表（一个词可对应多个服务）。 */
+    fun wakeWordTargets(ctx: Context, word: String): List<String> {
+        val w = word.trim()
+        val raw = wakeWordMap(ctx).firstOrNull { it.first == w }?.second ?: return emptyList()
+        return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+        fun voiceKeywordsNormalized(ctx: Context): List<Triple<String, String, String>> {
         val raw = voiceKeywordsRaw(ctx)
         val c = kwCache
         if (c != null && kwCacheSig == raw) return c
@@ -659,13 +729,62 @@ object AppSettings {
     // 旧方案「读屏拦截语音助手」已移除（依赖助手显示文字，实测不可靠）。
     // 现在只有 Vosk 离线识别。
 
-    /**
+    // ══════════ 语音引擎选择 ══════════
+    //
+    // kws  = onnx-wakeword 唤醒词检测（1.4MB，推荐，默认）
+    //        · 3 个唤醒词：来福 / 你好电脑 / 开始播放
+    //        · 中文准确率 98-100%，误触 1.8-4.3 次/小时
+    //        · 完全离线，不需要任何额外 App
+    //
+    // star = 星言 ASR 服务（可选，需装 com.rj0329.asrservice.beta）
+    //        · 星言内置豆包离线/在线、Whisper、sherpa-onnx、
+    //          飞飞引擎、腾讯云等 9 种引擎
+    //        · 用户可在星言里自己切换引擎
+    //
+    // 历史：曾经用 Vosk（42MB 通用识别），因对生造词识别太差已彻底删除。
+
+    fun voiceEngine(ctx: Context): String =
+        p(ctx).getString("voice_engine_kind", "kws").orEmpty().ifEmpty { "kws" }
+
+    fun setVoiceEngine(ctx: Context, engine: String) {
+        p(ctx).edit().putString("voice_engine_kind", engine).commit()
+    }
+
+        /**
      * 持续聆听：开启后麦克风一直开着，随时说关键词。
      * 关闭：靠手势/悬浮按钮唤醒一次，说完自动关（省电）。
      *
      * 默认关闭 —— 持续听麦克风耗电明显，用户应自己选。
      */
-    fun voiceAlwaysListen(ctx: Context): Boolean =
+    // ══════════ 按应用屏蔽识别 ══════════
+    //
+    // 用户想法："勾选微信，在微信里语音识别的麦克风就自动关闭。"
+    //
+    // 语义：列在这里的包 = 这些应用里**不识别**。
+    //       不在列表里 = 允许识别（默认全部允许）。
+
+    /** 读取屏蔽的应用包名集合。 */
+    fun voiceBlockPkgs(ctx: Context): Set<String> {
+        val raw = p(ctx).getString("voice_block_pkgs", "").orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return raw.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    /** 保存屏蔽列表。 */
+    fun setVoiceBlockPkgs(ctx: Context, pkgs: Collection<String>) {
+        val raw = pkgs.map { it.trim() }.filter { it.isNotEmpty() }
+            .distinct().joinToString("\n")
+        p(ctx).edit().putString("voice_block_pkgs", raw).commit()
+    }
+
+    /** 当前应用是否被屏蔽。 */
+    fun isVoiceBlocked(ctx: Context, pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        val set = voiceBlockPkgs(ctx)
+        return set.any { pkg == it || pkg.startsWith(it + ".") }
+    }
+
+        fun voiceAlwaysListen(ctx: Context): Boolean =
         // 默认开启：App 启动后自动开始语音识别。
         //
         // 为什么改默认值：

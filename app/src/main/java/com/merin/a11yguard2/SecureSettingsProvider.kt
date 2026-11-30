@@ -27,17 +27,37 @@ class SecureSettingsProvider : ToggleProvider {
             Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
         }.getOrNull().orEmpty()
         val newList = SecureList.apply(raw, comp, want)
+
+        // ══ 关键：内容没变就不写 ══
+        //
+        // ColorOS 在 enabled_accessibility_services 被**写入**时弹窗，
+        // 即使写的是完全相同的值也会弹。
+        //
+        // 所以先比较：一模一样就直接返回成功，完全不碰系统设置。
+        if (newList == raw) {
+            Diag.log("secure", "已是目标状态，跳过写入（避免弹窗）")
+            return ToggleResult("secure", comp, true, true, true)
+        }
+
         return try {
             val putOk = Settings.Secure.putString(
                 ctx.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
                 newList
             )
-            Settings.Secure.putString(
+            // ACCESSIBILITY_ENABLED 也只在值变化时才写
+            val wantEnabled = if (newList.isEmpty()) "0" else "1"
+            val curEnabled = Settings.Secure.getString(
                 ctx.contentResolver,
-                Settings.Secure.ACCESSIBILITY_ENABLED,
-                if (newList.isEmpty()) "0" else "1"
+                Settings.Secure.ACCESSIBILITY_ENABLED
             )
+            if (curEnabled != wantEnabled) {
+                Settings.Secure.putString(
+                    ctx.contentResolver,
+                    Settings.Secure.ACCESSIBILITY_ENABLED,
+                    wantEnabled
+                )
+            }
             val ok = pollVerify(ctx, comp, want, 3000)
             Diag.log("secure", "put=$putOk verify=$ok list=$newList")
             ToggleResult(route, comp, true, putOk, ok, if (ok) null else "写入后回读未变化")

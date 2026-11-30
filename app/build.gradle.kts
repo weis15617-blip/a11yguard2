@@ -13,7 +13,6 @@ android {
         resourceConfigurations += listOf("zh", "zh-rCN", "zh-rTW", "en")
 
         // 只打包 arm64-v8a：省掉 armeabi-v7a / x86 / x86_64 的 native 库
-        // Vosk 每个 ABI 约 3-4 MB，只留一个能省 8-10 MB
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -108,6 +107,9 @@ android {
 }
 
 dependencies {
+    // sherpa-onnx（含 onnxruntime，内置 KWS/ASR/TTS）
+    implementation(files("libs/sherpa-onnx.aar"))
+
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 
@@ -136,10 +138,7 @@ dependencies {
     // RecyclerView：长列表（服务列表）替代 ScrollView + 线性堆叠
     implementation("androidx.recyclerview:recyclerview:1.3.2")
 
-    // 离线语音识别（Vosk，Apache 2.0）
     // APK 只带库（~12MB），语言模型首次运行时下载到应用私有目录，
-    // 避免 APK 变成 54MB。见 VoskRecognizer.kt。
-    implementation("com.alphacephei:vosk-android:0.3.47")
 
     testImplementation("junit:junit:4.13.2")
 }

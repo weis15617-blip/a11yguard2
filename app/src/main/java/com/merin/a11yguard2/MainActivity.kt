@@ -34,6 +34,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import rikka.shizuku.Shizuku
+import android.widget.CheckBox
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
@@ -175,14 +176,14 @@ class MainActivity : AppCompatActivity() {
         return best.name
     }
 
-    private val titles = arrayOf("概览", "服务", "手势", "设置", "诊断", "关于")
+    private val titles = arrayOf("概览", "服务", "手势", "语音", "设置", "诊断")
     private val icons = intArrayOf(
         android.R.drawable.ic_menu_compass,
         android.R.drawable.ic_menu_sort_by_size,
         android.R.drawable.ic_menu_mylocation,
+        android.R.drawable.ic_btn_speak_now,
         android.R.drawable.ic_menu_manage,
-        android.R.drawable.ic_menu_recent_history,
-        android.R.drawable.ic_menu_info_details
+        android.R.drawable.ic_menu_recent_history
     )
 
     private val prefs get() = SvcRepo.prefs(this)
@@ -194,24 +195,14 @@ class MainActivity : AppCompatActivity() {
         // （可能是系统以 START_STICKY 拉起时走了不同路径）。
         // 这里再检查一次，延迟 5 秒等界面稳定。
         runCatching {
-            if (AppSettings.voiceAlwaysListen(this) && VoskRecognizer.modelReady(this)) {
+            if (AppSettings.voiceAlwaysListen(this) && VoiceEngine.ready(this)) {
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                    if (!VoskRecognizer.listening) {
-                        Thread {
-                            runCatching {
-                                if (VoskRecognizer.loadModel(applicationContext)) {
-                                    VoskRecognizer.onText = { text ->
-                                        AssistantBridge.matchRecognizedText(text) { kw, action ->
-                                            Diag.log("vosk", "执行 $kw → $action")
-                                            Triggers.runAction(applicationContext, action, "vosk")
-                                        }
-                                    }
-                                    val ok = VoskRecognizer.start(applicationContext)
-                                    Diag.log("vosk", "MainActivity 拉起持续聆听: $ok")
-                                }
-                            }
-                        }.start()
-                    }
+                    Thread {
+                        runCatching {
+                            val ok = VoiceEngine.start(applicationContext)
+                            Diag.log("voice", "MainActivity 拉起持续聆听: $ok")
+                        }
+                    }.start()
                 }, 5000L)
             }
         }
@@ -385,7 +376,7 @@ class MainActivity : AppCompatActivity() {
      * 重建虽然"重"，但只有状态真的变化时才发生，实际开销可以接受，
      * 而且能保证 100% 一致。
      */
-    private fun invalidateCurrentPage() {
+    fun invalidateCurrentPage() {
         // ── 重建频率保护 ──
         //
         // 每次重建会丢弃整页 View 树并新建 N 个 GradientDrawable，
@@ -603,9 +594,9 @@ class MainActivity : AppCompatActivity() {
         0 -> pageHome()
         1 -> pageServices()
         2 -> pageGestures()
-        3 -> pageSettings()
-        4 -> pageDiag()
-        else -> pageAbout()
+        3 -> pageVoice()
+        4 -> pageSettings()
+        else -> pageDiag()
     }
 
     // ---------- 概览 ----------
@@ -1239,6 +1230,196 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- 手势（音量键 / 摇一摇 / 锁屏动作） ----------
+
+    // ---------- 语音 ----------
+
+    private fun pageVoice(): View {
+        val ll = column()
+
+        // ══ 读取所有状态 ══
+        val listening = VoiceEngine.isListening()
+        val alwaysOn = AppSettings.voiceAlwaysListen(this)
+        val items = AppSettings.wakeWordItems(this)
+        val enabledCount = items.count { it.enabled }
+        val disabledCount = items.size - enabledCount
+        val gesture = AppSettings.voiceGesture(this)
+        val gestureLabel = when (gesture) {
+            "shake" -> "摇一摇"
+            "backtap" -> "背面双击"
+            "volup" -> "双击上键"
+            "voldown" -> "双击下键"
+            else -> "不使用"
+        }
+
+        // ══════════ ① 开关状态 ══════════
+        ll.addView(sectionTitle("语音开关"))
+
+        // 总开关（大按钮，状态明确）
+        ll.addView(cardWrap(
+            TextView(this).apply {
+                text = if (listening) "语音识别：已开启" else "语音识别：已关闭"
+                textSize = 17f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(Color.parseColor(if (listening) GREEN else SUB))
+                setPadding(dp(16), dp(18), dp(16), dp(18))
+                isClickable = true
+                isFocusable = true
+                contentDescription = buildString {
+                    append(if (listening) "语音识别已开启" else "语音识别已关闭")
+                    append("。双击")
+                    append(if (listening) "关闭" else "开启")
+                }
+                setOnClickListener {
+                    if (VoiceEngine.isListening()) {
+                        VoiceEngine.stop()
+                        toast("语音识别已关闭")
+                    } else {
+                        val ok = VoiceEngine.start(this@MainActivity)
+                        toast(if (ok) "语音识别已开启" else "启动失败，请检查录音权限")
+                    }
+                    invalidateCurrentPage()
+                }
+            }
+        ))
+
+        // 持续聆听开关（勾选框，状态明确）
+        val alwaysCb = CheckBox(this).apply {
+            text = if (alwaysOn) "持续聆听：已开启" else "持续聆听：已关闭"
+            textSize = 15f
+            isChecked = alwaysOn
+            isFocusable = true
+            setTextColor(Color.parseColor(TEXT))
+            setPadding(dp(10), dp(12), dp(10), dp(12))
+            contentDescription = buildString {
+                append(if (alwaysOn) "持续聆听已开启" else "持续聆听已关闭")
+                append("。开启后麦克风常开，随时可以说话")
+            }
+            setOnCheckedChangeListener { _, checked ->
+                AppSettings.setVoiceAlwaysListen(this@MainActivity, checked)
+                text = if (checked) "持续聆听：已开启" else "持续聆听：已关闭"
+                if (checked) {
+                    VoiceEngine.start(this@MainActivity)
+                    toast("持续聆听已开启")
+                } else {
+                    VoiceEngine.stop()
+                    toast("持续聆听已关闭")
+                }
+                invalidateCurrentPage()
+            }
+        }
+        ll.addView(cardWrap(alwaysCb))
+
+        // 暂停识别（临时闭嘴，编辑设置时用）
+        ll.addView(cardWrap(clickRow(
+            if (VoiceEngine.isListening()) "暂停识别（临时关闭麦克风）" else "识别已暂停"
+        ) {
+            if (VoiceEngine.isListening()) {
+                VoiceEngine.stop()
+                toast("已暂停识别。编辑设置时不会被误触发")
+            } else {
+                val ok = VoiceEngine.start(this)
+                toast(if (ok) "已恢复识别" else "启动失败")
+            }
+            invalidateCurrentPage()
+        }))
+
+        // ══════════ ② 关键词 ══════════
+        ll.addView(sectionTitle("关键词"))
+
+        // 状态行（只读）
+        val kwStatus = when {
+            items.isEmpty() -> "还没有关键词"
+            disabledCount > 0 -> "$enabledCount 个启用 · $disabledCount 个关闭"
+            else -> "$enabledCount 个，全部启用"
+        }
+        ll.addView(cardWrap(
+            TextView(this).apply {
+                text = kwStatus
+                textSize = 14f
+                setTextColor(Color.parseColor(SUB))
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                isFocusable = true
+                contentDescription = "关键词状态：$kwStatus"
+            }
+        ))
+
+        // 关键词列表（每个显示名字 + 服务 + 开关状态）
+        if (items.isNotEmpty()) {
+            items.forEach { item ->
+                val svcName = runCatching {
+                    SvcRepo.all(this)
+                        .firstOrNull { it.comp == item.comp }?.label
+                }.getOrNull() ?: item.comp.substringAfterLast('/')
+
+                ll.addView(cardWrap(
+                    TextView(this).apply {
+                        text = (if (item.enabled) "☑ " else "☐ ") +
+                            "${item.word}  →  $svcName"
+                        textSize = 15f
+                        setTextColor(
+                            Color.parseColor(if (item.enabled) TEXT else SUB)
+                        )
+                        setPadding(dp(16), dp(14), dp(16), dp(14))
+                        isFocusable = true
+                        contentDescription = buildString {
+                            append(if (item.enabled) "已启用" else "已关闭")
+                            append("，关键词 ${item.word}，调用 $svcName")
+                        }
+                    }
+                ))
+            }
+        }
+
+        // 编辑入口
+        ll.addView(cardWrap(clickRow("编辑关键词…") {
+            VoiceUi.showEditWakeWord(this)
+        }))
+
+        // ══════════ ③ 应用屏蔽 ══════════
+        ll.addView(sectionTitle("应用屏蔽"))
+        val blockedPkgs = AppSettings.voiceBlockPkgs(this)
+        ll.addView(cardWrap(
+            TextView(this).apply {
+                text = if (blockedPkgs.isEmpty()) "未屏蔽任何应用" else "已屏蔽  个应用"
+                textSize = 14f
+                setTextColor(Color.parseColor(SUB))
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                isFocusable = true
+            }
+        ))
+        ll.addView(cardWrap(clickRow("选择要屏蔽的应用…") {
+            VoiceUi.showAppBlock(this)
+        }))
+        ll.addView(hint("勾选的应用里不会启动语音识别（例如微信、游戏）。不勾选的（如桌面）正常识别。"))
+
+        // ══════════ ④ 手势启动 ══════════
+        ll.addView(sectionTitle("手势启动"))
+        ll.addView(cardWrap(clickRow("当前手势：$gestureLabel") {
+            val opts = arrayOf("不使用", "摇一摇", "背面双击", "双击上键", "双击下键")
+            val keys = arrayOf("", "shake", "backtap", "volup", "voldown")
+            val idx = keys.indexOf(gesture).coerceAtLeast(0)
+            MaterialAlertDialogBuilder(this)
+                .setTitle("手势启动")
+                .setSingleChoiceItems(opts, idx) { d, which ->
+                    AppSettings.setVoiceGesture(this, keys[which])
+                    toast("已设为${opts[which]}")
+                    d.dismiss()
+                    invalidateCurrentPage()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }))
+
+        // ══════════ ④ 说明 ══════════
+        ll.addView(hint(
+            "全部离线运行，不联网、不上传音频。\n" +
+                "说关键词就能切换对应服务。\n" +
+                "关键词可随时改名字、开关、换绑服务。"
+        ))
+
+        return ScrollView(this).apply { addView(ll) }
+    }
+
 
     private fun pageGestures(): View {
         val ll = column()
@@ -2220,13 +2401,6 @@ class MainActivity : AppCompatActivity() {
         //
         // 这是独立于语音助手的方案：直接用 Android 官方 API 听关键词。
         // 优势：不依赖小布/其他助手把文字显示在界面上。
-        // ══ 语音识别（Vosk 离线，不依赖任何语音助手）══
-        ll.addView(cardWrap(clickRow("语音识别（离线，不依赖助手）") {
-            VoiceUi.showVoiceControl(this)
-        }))
-        ll.addView(cardWrap(clickRow("唤醒词：" + VoiceUi.wakeLabel(this)) {
-            VoiceUi.showWakeWord(this); invalidateCurrentPage()
-        }))
 
         ll.addView(cardWrap(selectorRow("更新源", updateSourceLabel()) {
             editUpdateSource()
@@ -2512,7 +2686,7 @@ class MainActivity : AppCompatActivity() {
                         Diag.log("backup", "导入 $ok: $msg")
                         if (ok) {
                             // 重建 grammar，让新关键词生效
-                            runCatching { VoskRecognizer.rebuildGrammar(this) }
+                            runCatching { VoiceEngine.reloadGrammar(this) }
                             invalidateCurrentPage()
                         }
                     }
@@ -2605,6 +2779,42 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, dp(10))
         }
         ll.addView(diagBody)
+
+        // ══════════ 以下合并自「关于」页 ══════════
+
+        ll.addView(sectionTitle("应用信息"))
+        ll.addView(TextView(this).apply {
+            text = "包名：com.merin.a11yguard2\n" +
+                "版本：${BuildConfig.VERSION_NAME}（versionCode ${BuildConfig.VERSION_CODE}）\n" +
+                "执行层：自动（WRITE_SECURE_SETTINGS 直写 → Shizuku → 点按）\n" +
+                "保活：前台服务 + 30 分钟自检 + 开机补启\n" +
+                "语音：sherpa-onnx KWS（4.5 MB，完全离线）"
+            textSize = 13f
+            setTextColor(Color.parseColor(TEXT))
+        })
+
+        ll.addView(sectionTitle("反馈与交流"))
+        ll.addView(cardWrap(clickRow("加入 QQ 群反馈：${FEEDBACK_QQ_GROUP}") {
+            copyText(FEEDBACK_QQ_GROUP, "群号已复制，打开 QQ 粘贴搜索即可加入")
+        }))
+        ll.addView(hint(
+            "遇到问题请先复制上方日志再反馈，日志里有关键运行信息，能大幅加快定位速度。"
+        ))
+
+        ll.addView(sectionTitle("技术事实"))
+        listOf(
+            "WRITE_SECURE_SETTINGS 是 signature|privileged 权限，普通安装拿不到；用一次 adb shell pm grant 授予后由系统按包保存，重启手机仍有效，卸载重装后才需重新授权。",
+            "拥有直写权限后，开关服务不依赖 Shizuku 常驻，也不依赖本 App 的无障碍服务在运行；它直接读写 Settings.Secure.enabled_accessibility_services。",
+            "Shizuku 在非 root 设备每次重启后需用 ADB/无线调试重新启动，无法做到「授权一次永久」，因此只作为可选执行层。",
+            "本 App 自身必须被手动开启一次（自举限制）；但直写路径可在服务被系统移除后直接把开关写回去。"
+        ).forEach {
+            ll.addView(TextView(this).apply {
+                text = "· $it"
+                textSize = 12f
+                setTextColor(Color.parseColor(SUB))
+                setPadding(0, dp(2), 0, dp(6))
+            })
+        }
         return ScrollView(this).apply { addView(ll) }
     }
 
@@ -2801,47 +3011,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- 关于 ----------
-
-    private fun pageAbout(): View {
-        val ll = column()
-        ll.addView(sectionTitle("无障碍守护"))
-        ll.addView(TextView(this).apply {
-            // 版本号从 BuildConfig 读，别再写死 —— 之前写死的 1.5.0 一直没跟着
-            // versionName 更新，用户看关于页会以为装的是旧版。
-            text = "包名：com.merin.a11yguard2\n" +
-                "版本：${BuildConfig.VERSION_NAME}（versionCode ${BuildConfig.VERSION_CODE}）\n" +
-                "执行层：自动（WRITE_SECURE_SETTINGS 直写 → Shizuku → 点按）\n" +
-                "保活：前台服务 + 15 分钟自检 + 开机补启"
-            textSize = 13f
-            setTextColor(Color.parseColor(TEXT))
-        })
-
-        // ── 反馈渠道 ──
-        // 放在最前面而不是页面底部：用户遇到问题时最先想找的就是"去哪反馈"。
-        ll.addView(sectionTitle("反馈与交流"))
-        ll.addView(cardWrap(clickRow("加入 QQ 群反馈：${FEEDBACK_QQ_GROUP}") {
-            copyText(FEEDBACK_QQ_GROUP, "群号已复制，打开 QQ 粘贴搜索即可加入")
-        }))
-        ll.addView(hint(
-            "遇到问题请先到「诊断」页复制日志再反馈，日志里有关键运行信息，" +
-                "能大幅加快定位速度。"
-        ))
-        ll.addView(sectionTitle("技术事实"))
-        listOf(
-            "WRITE_SECURE_SETTINGS 是 signature|privileged 权限，普通安装拿不到；用一次 adb shell pm grant 授予后由系统按包保存，重启手机仍有效，卸载重装后才需重新授权。",
-            "拥有直写权限后，开关服务不依赖 Shizuku 常驻，也不依赖本 App 的无障碍服务在运行；它直接读写 Settings.Secure.enabled_accessibility_services。",
-            "Shizuku 在非 root 设备每次重启后需用 ADB/无线调试重新启动，无法做到“授权一次永久”，因此只作为可选执行层。",
-            "本 App 自身必须被手动开启一次（自举限制）；但直写路径可在服务被系统移除后直接把开关写回去。"
-        ).forEach {
-            ll.addView(TextView(this).apply {
-                text = "· $it"
-                textSize = 12f
-                setTextColor(Color.parseColor(SUB))
-                setPadding(0, dp(2), 0, dp(6))
-            })
-        }
-        return ScrollView(this).apply { addView(ll) }
-    }
 
     // ---------- 高权限与选择器 ----------
 

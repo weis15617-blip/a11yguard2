@@ -148,6 +148,9 @@ class ShizukuProvider : ToggleProvider {
             Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
         }.getOrNull().orEmpty()
         val items = raw.split(':').filter { it.isNotBlank() }.toMutableList()
+        // ══ 保存原始状态（用于变更检测）══
+        // 必须在改 items 之前存，否则比较的两个东西永远相等
+        val oldList = items.joinToString(":")
         val target = SvcRepo.normalize(comp)
         val present = items.any { SvcRepo.normalize(it) == target }
         if (want && !present) items.add(target)
@@ -168,22 +171,42 @@ class ShizukuProvider : ToggleProvider {
 
         // 做一次移除再添加，Crashed services 立刻变空、服务正常绑定。
 
+        // ══ 变更检测：目标已达到就不写 ══
+        //
+        // 每次 settings put enabled_accessibility_services 都会让
+        // ColorOS 弹「检测到无障碍权限」。能少写一次就少弹一次。
+        // ══ 变更检测 ══
+        //
+        // 注意：必须用 oldList（修改前的原始值）比较，
+        // 不能用 items —— 它已经被就地修改过了，跟 newList 永远相等。
+        val curSet = oldList.split(":").filter { it.isNotBlank() }
+            .map { SvcRepo.normalize(it) }.toSet()
+        val wantSet = newList.split(":").filter { it.isNotBlank() }
+            .map { SvcRepo.normalize(it) }.toSet()
+
+        if (curSet == wantSet) {
+            Diag.log("shizuku", "已是目标状态，跳过写入（避免弹窗）")
+            return ToggleResult("shizuku", target, true, true, true)
+        }
+
         val withoutTarget = items.filter { SvcRepo.normalize(it) != target }.joinToString(":")
 
-        val cmd = if (want) {
+        // ══ 是否需要用「先删再加」清 Crashed services ══
+        //
+        // 只在目标服务**确实崩溃过**时才做，否则会多弹 1-2 次窗。
+        // 判断依据：AccessibilityManager 的 crashed 列表。
+        val needReset = want && isInCrashedList(ctx, target)
+        if (needReset) {
+            Diag.log("shizuku", "目标在崩溃黑名单 → 先删再加 $target")
+        }
 
+        val cmd = if (needReset) {
             "settings put secure enabled_accessibility_services '" + withoutTarget + "'; sleep 0.25; " +
-
                 "settings put secure enabled_accessibility_services '" + newList + "'; " +
-
                 "settings put secure accessibility_enabled 1"
-
         } else {
-
             "settings put secure enabled_accessibility_services '" + newList + "'; " +
-
                 "settings put secure accessibility_enabled " + enabled
-
         }
         return try {
             val code = runShell(cmd)
@@ -217,6 +240,25 @@ class ShizukuProvider : ToggleProvider {
             ToggleResult(route, comp, false, false, false, "shizuku 执行失败：" + (t.message ?: t.javaClass.simpleName))
         }
     }
+
+    /**
+     * 目标服务是否在系统的「崩溃黑名单」里。
+     *
+     * Android 的 AccessibilityManagerService 维护 mCrashedServices，
+     * 服务崩溃过后即使重新 put 设置也不会绑定，必须观察到一次状态跳变。
+     *
+     * 只在真的崩溃时才做「先删再加」，平时直接写一次 —— 少弹窗。
+     */
+    private fun isInCrashedList(ctx: android.content.Context, comp: String): Boolean = runCatching {
+        val am = ctx.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
+            as? android.view.accessibility.AccessibilityManager ?: return@runCatching false
+        // 通过反射读 mCrashedServices（没有公开 API）
+        val f = am.javaClass.getDeclaredField("mCrashedServices")
+        f.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val set = f.get(am) as? Set<*>
+        set?.any { it.toString().contains(comp.substringAfterLast('/')) } ?: false
+    }.getOrDefault(false)
 
     private fun runShell(cmd: String): Int = execShell(cmd)
 }

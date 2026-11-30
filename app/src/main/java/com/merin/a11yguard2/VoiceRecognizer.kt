@@ -146,6 +146,18 @@ object VoiceRecognizer {
 
     /** 重启计数，用于限流（避免错误时疯狂重启）。 */
     private var restartCount = 0
+
+    /**
+     * 看门狗（防止识别器停在 speaking 不返回）。
+     *
+     * 星言这类识别器不认 EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS，
+     * 会一直停在 speaking 状态永远不返回 onResults。
+     * 实测日志：11:21:44 状态 speaking，之后 40 秒无任何更新。
+     *
+     * 看门狗保证：最多 8 秒一定拿到一次结果（或超时重启）。
+     */
+    private val watchdogHandler =
+        android.os.Handler(android.os.Looper.getMainLooper())
     private var lastErrorAt = 0L
 
     /**
@@ -228,6 +240,15 @@ object VoiceRecognizer {
         }
         runCatching { r.startListening(intent) }
             .onFailure { Diag.log("voice", "startListening 失败 ${it.message}") }
+
+        // ══ 看门狗：8 秒无结果就主动结束 ══
+        watchdogHandler.removeCallbacksAndMessages(null)
+        watchdogHandler.postDelayed({
+            if (listening) {
+                Diag.log("voice", "看门狗触发：8 秒无结果，主动结束识别")
+                runCatching { recognizer?.stopListening() }
+            }
+        }, 8000L)
     }
 
     private val listener = object : RecognitionListener {
@@ -250,6 +271,7 @@ object VoiceRecognizer {
         }
 
         override fun onError(error: Int) {
+            watchdogHandler.removeCallbacksAndMessages(null)
             val name = when (error) {
                 SpeechRecognizer.ERROR_AUDIO -> "AUDIO"
                 SpeechRecognizer.ERROR_CLIENT -> "CLIENT"
@@ -289,6 +311,7 @@ object VoiceRecognizer {
         }
 
         override fun onResults(results: Bundle?) {
+            watchdogHandler.removeCallbacksAndMessages(null)
             val texts = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val text = texts?.firstOrNull()?.trim().orEmpty()
             if (text.isNotEmpty()) {

@@ -206,38 +206,27 @@ object Triggers {
      * 反应」。所以这里把裸组件名当成 toggle:<component> 同样处理。
      */
     fun runAction(ctx: Context, action: String, source: String) {
-            // ══ 手势唤醒语音 ══
-            //
-            // 用户设置了「手势启动」时，该手势会先唤醒 Vosk 15 秒，
-            // 期间说关键词即可；15 秒后自动关（省电）。
-            runCatching {
-                val g = AppSettings.voiceGesture(ctx)
-                if (g.isNotEmpty() && g == source && !VoskRecognizer.listening) {
-                    if (VoskRecognizer.modelReady(ctx)) {
-                        Diag.log("vosk", "手势 $source 唤醒语音（15 秒）")
-                        Thread {
-                            runCatching {
-                                if (VoskRecognizer.loadModel(ctx)) {
-                                    VoskRecognizer.onText = { text ->
-                                        AssistantBridge.matchRecognizedText(text) { kw, act ->
-                                            Diag.log("vosk", "执行 $kw → $act")
-                                            Triggers.runAction(ctx, act, "vosk")
-                                        }
-                                    }
-                                    VoskRecognizer.start(ctx)
-                                    // 15 秒后自动关闭（持续聆听没开时）
-                                    Thread.sleep(15_000)
-                                    if (!AppSettings.voiceAlwaysListen(ctx)) {
-                                        VoskRecognizer.stop()
-                                        Diag.log("vosk", "15 秒到，语音已关闭")
-                                    }
-                                }
-                            }
-                        }.start()
-                        return
+        // ══ 手势唤醒语音 ══
+        //
+        // 用户设置了「手势启动」时，该手势会先唤醒识别 15 秒，
+        // 期间说关键词即可；15 秒后自动关（持续聆听没开时）。
+        runCatching {
+            val g = AppSettings.voiceGesture(ctx)
+            if (g.isNotEmpty() && g == source) {
+                Thread {
+                    runCatching {
+                        VoiceEngine.start(ctx)
+                        Thread.sleep(15_000)
+                        if (!AppSettings.voiceAlwaysListen(ctx)) {
+                            VoiceEngine.stop()
+                            Diag.log("voice", "15 秒到，语音已关闭")
+                        }
                     }
-                }
+                }.start()
+                return
             }
+        }
+
 
         val a = action.trim()
 

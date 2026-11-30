@@ -234,6 +234,42 @@ class TapAgentService : AccessibilityService() {
     @Volatile
     private var dismissingPopup = false
 
+        /** 上一个前台包名（用于应用屏蔽判断）。 */
+    @Volatile
+    private var lastAppPkg: String = ""
+
+    /** 是否因应用屏蔽而暂停了识别。 */
+    @Volatile
+    private var pausedByAppBlock = false
+
+    /**
+     * 根据当前前台应用，决定是否要停/启识别。
+     *
+     * 规则：
+     *   · 当前应用在屏蔽列表里 → 停止识别
+     *   · 不在屏蔽列表里 → 恢复识别（如果持续聆听开着）
+     */
+    private fun evaluateMicGate(pkg: String) {
+        if (pkg.isEmpty()) return
+        if (!AppSettings.voiceAlwaysListen(this)) return
+
+        val blocked = AppSettings.isVoiceBlocked(this, pkg)
+        val listening = VoiceEngine.isListening()
+
+        when {
+            blocked && listening -> {
+                Diag.log("voicegate", "$pkg 在屏蔽列表 → 停止识别")
+                runCatching { VoiceEngine.stop() }
+                pausedByAppBlock = true
+            }
+            !blocked && !listening && pausedByAppBlock -> {
+                Diag.log("voicegate", "$pkg 不在屏蔽列表 → 恢复识别")
+                pausedByAppBlock = false
+                runCatching { VoiceEngine.start(this) }
+            }
+        }
+    }
+
         @Volatile
     private var lastAssistantEventAt = 0L
 
@@ -1077,6 +1113,17 @@ class TapAgentService : AccessibilityService() {
                 foregroundPkg = evtPkg
                 lastAssistantEventAt = System.currentTimeMillis()
             }
+        }
+
+        // ── 应用屏蔽：当前应用在屏蔽列表里 → 停识别 ──
+        //
+        // 用户想法："勾选微信，在微信里语音识别的麦克风就自动关闭。"
+        //
+        // 只在窗口状态真正变化时才检查（TYPE_WINDOW_STATE_CHANGED），
+        // 避免每个事件都做字符串匹配。
+        if (evtType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            lastAppPkg = evtPkg
+            eventHandler?.post { evaluateMicGate(evtPkg) }
         }
 
         // ── 弹窗自动确认（事件驱动，最可靠）──

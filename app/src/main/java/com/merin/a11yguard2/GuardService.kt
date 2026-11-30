@@ -118,23 +118,16 @@ class GuardService : Service() {
         //
         // 延迟 3 秒：等无障碍服务、悬浮窗、ANR 修复都就绪，
         // 避免和它们抢 CPU（Vosk 加载模型要 1-2 秒）。
-        if (AppSettings.voiceAlwaysListen(this) && VoskRecognizer.modelReady(this)) {
-            Diag.log("vosk", "持续聆听已开启 → 3 秒后自动启动")
+        // 首次启动自动配一个可用关键词
+        runCatching { SherpaKws.ensureDefaultKeyword(this) }
+
+        if (AppSettings.voiceAlwaysListen(this) && VoiceEngine.ready(this)) {
+            Diag.log("voice", "持续聆听已开启 → 3 秒后自动启动（引擎=${VoiceEngine.current(this)}）")
             handler.postDelayed({
                 Thread {
                     runCatching {
-                        if (!VoskRecognizer.listening) {
-                            if (VoskRecognizer.loadModel(this)) {
-                                VoskRecognizer.onText = { text ->
-                                    AssistantBridge.matchRecognizedText(text) { kw, action ->
-                                        Diag.log("vosk", "执行 $kw → $action")
-                                        Triggers.runAction(this, action, "vosk")
-                                    }
-                                }
-                                val ok = VoskRecognizer.start(this)
-                                Diag.log("vosk", "持续聆听启动: $ok")
-                            }
-                        }
+                        val ok = VoiceEngine.start(this)
+                        Diag.log("voice", "持续聆听启动: $ok")
                     }
                 }.start()
             }, 3000L)
