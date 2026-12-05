@@ -79,23 +79,6 @@ object AppSettings {
         assistantPkgsRaw(ctx).lines().map { it.trim() }.filter { it.isNotEmpty() }
 
     /**
-     * 指定的语音识别器组件（形如 `pkg/pkg.Class`）。空 = 用系统默认。
-     *
-     * 为什么允许手选：不同识别器差异极大 ——
-     *   · Google TTS 的识别器需要联网，国内常报 onError 11
-     *   · 厂商自带识别器多数离线可用
-     *   · 有的识别器只支持特定语言
-     * 不提供切换的话，默认那个不能用就等于功能废了。
-     */
-    fun voiceRecognizer(ctx: Context): String =
-        p(ctx).getString("voice_recognizer", "").orEmpty()
-
-    fun setVoiceRecognizer(ctx: Context, comp: String) {
-        p(ctx).edit().putString("voice_recognizer", comp.trim()).apply()
-    }
-
-
-    /**
      * 语音关键词表。格式：「关键词|动作」每行一条。
      *
      * 动作格式与 Triggers.runAction 一致：
@@ -483,22 +466,6 @@ object AppSettings {
         p(ctx).getStringSet("voice_keywords_disabled", emptySet())
             ?.toSet().orEmpty()
 
-    /** 某条口令是否启用（默认启用）。 */
-    fun isPhraseEnabled(ctx: Context, phrase: String): Boolean =
-        phrase !in disabledPhrases(ctx)
-
-    /** 设置某条口令的启用状态。 */
-    fun setPhraseEnabled(ctx: Context, phrase: String, enabled: Boolean) {
-        val cur = disabledPhrases(ctx).toMutableSet()
-        if (enabled) cur.remove(phrase) else cur.add(phrase)
-        p(ctx).edit().putStringSet("voice_keywords_disabled", cur).commit()
-    }
-
-    /** 全部启用。 */
-    fun enableAllPhrases(ctx: Context) {
-        p(ctx).edit().putStringSet("voice_keywords_disabled", emptySet()).apply()
-    }
-
     // ══════════ 魔法词开关 ══════════
 
     /** 魔法词是否启用（默认关）。 */
@@ -745,13 +712,6 @@ object AppSettings {
     //
     // 历史：曾经用 Vosk（42MB 通用识别），因对生造词识别太差已彻底删除。
 
-    fun voiceEngine(ctx: Context): String =
-        p(ctx).getString("voice_engine_kind", "kws").orEmpty().ifEmpty { "kws" }
-
-    fun setVoiceEngine(ctx: Context, engine: String) {
-        p(ctx).edit().putString("voice_engine_kind", engine).commit()
-    }
-
         /**
      * 持续聆听：开启后麦克风一直开着，随时说关键词。
      * 关闭：靠手势/悬浮按钮唤醒一次，说完自动关（省电）。
@@ -764,57 +724,6 @@ object AppSettings {
     //
     // 语义：列在这里的包 = 这些应用里**不识别**。
     //       不在列表里 = 允许识别（默认全部允许）。
-
-    /** 读取屏蔽的应用包名集合。 */
-    fun voiceBlockPkgs(ctx: Context): Set<String> {
-        val raw = p(ctx).getString("voice_block_pkgs", "").orEmpty()
-        if (raw.isBlank()) return emptySet()
-        return raw.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-    }
-
-    /** 保存屏蔽列表。 */
-    fun setVoiceBlockPkgs(ctx: Context, pkgs: Collection<String>) {
-        val raw = pkgs.map { it.trim() }.filter { it.isNotEmpty() }
-            .distinct().joinToString("\n")
-        p(ctx).edit().putString("voice_block_pkgs", raw).commit()
-    }
-
-    /** 当前应用是否被屏蔽。 */
-    fun isVoiceBlocked(ctx: Context, pkg: String): Boolean {
-        if (pkg.isBlank()) return false
-        val set = voiceBlockPkgs(ctx)
-        return set.any { pkg == it || pkg.startsWith(it + ".") }
-    }
-
-        fun voiceAlwaysListen(ctx: Context): Boolean =
-        // 默认开启：App 启动后自动开始语音识别。
-        //
-        // 为什么改默认值：
-        //   原来默认 false，用户装完说"语音唤醒不行了"——
-        //   实际是开关没开。改成 true 后开箱即用。
-        //
-        // 耗电已经优化过：
-        //   · 锁屏自动停止（睡觉零耗电）
-        //   · 静音喂全 0 数据（CPU 2-11%）
-        //   · grammar 只 10 个词
-        //
-        // 觉得耗电可以在设置里关掉，改用手势唤醒。
-        p(ctx).getBoolean("voice_always_listen", true)
-
-    fun setVoiceAlwaysListen(ctx: Context, on: Boolean) {
-        p(ctx).edit().putBoolean("voice_always_listen", on).commit()
-    }
-
-    /**
-     * 语音唤醒手势（复用现有的手势系统）。
-     * 空 = 未设置。
-     */
-    fun voiceGesture(ctx: Context): String =
-        p(ctx).getString("voice_gesture", "").orEmpty()
-
-    fun setVoiceGesture(ctx: Context, gesture: String) {
-        p(ctx).edit().putString("voice_gesture", gesture.trim()).commit()
-    }
 
         /** 是否启用「1x1 透明悬浮窗保活」（参照 GKD）。默认开启。 */
     fun keepAliveOverlayOn(ctx: Context): Boolean =
@@ -1058,24 +967,6 @@ object AppSettings {
         p(ctx).edit().putInt("backtap_gap_max_ms", ms.coerceIn(100, 800)).apply()
     }
 
-    /**
-     * 把实测间隔舍入到最近的档位。
-     *
-     * 用户说："敲击是 230，你就推荐 250" —— 取最近的，不是向下取。
-     */
-    fun nearestTapGapStep(rawMs: Int): Int {
-        var best = TAP_GAP_STEPS.first()
-        var bestDiff = Int.MAX_VALUE
-        for (s in TAP_GAP_STEPS) {
-            val d = kotlin.math.abs(s - rawMs)
-            if (d < bestDiff) {
-                bestDiff = d
-                best = s
-            }
-        }
-        return best
-    }
-
     // ══════════ 唤醒词灵敏度 ══════════
     //
     // 用户反馈"误触率太高"。
@@ -1095,19 +986,6 @@ object AppSettings {
         p(ctx).edit().putInt("voice_sensitivity", level.coerceIn(0, 2)).apply()
     }
 
-    /** 阈值：严格 0.40 / 标准 0.25 / 宽松 0.12 */
-    fun kwsThreshold(ctx: Context): Float = when (voiceSensitivity(ctx)) {
-        SENS_STRICT -> 0.40f
-        SENS_LOOSE -> 0.12f
-        else -> 0.25f
-    }
-
-    fun sensitivityLabel(ctx: Context): String = when (voiceSensitivity(ctx)) {
-        SENS_STRICT -> "严格（不易误触）"
-        SENS_LOOSE -> "宽松（好识别，可能误触）"
-        else -> "标准"
-    }
-
     // ══════════ 摇一摇冷却 ══════════
 
     val SHAKE_COOLDOWN_STEPS = intArrayOf(600, 800, 1000, 1200, 1500, 1800, 2000)
@@ -1117,19 +995,6 @@ object AppSettings {
 
     fun setShakeCooldownMs(ctx: Context, ms: Int) {
         p(ctx).edit().putInt("shake_cooldown_ms", ms.coerceIn(500, 2500)).apply()
-    }
-
-    fun nearestShakeCooldownStep(rawMs: Int): Int {
-        var best = SHAKE_COOLDOWN_STEPS.first()
-        var bestDiff = Int.MAX_VALUE
-        for (s in SHAKE_COOLDOWN_STEPS) {
-            val d = kotlin.math.abs(s - rawMs)
-            if (d < bestDiff) {
-                bestDiff = d
-                best = s
-            }
-        }
-        return best
     }
 
     /** 灵敏度档位 1..10（10 最灵敏），映射见 [BackTapLogic.paramsForSensitivity]。 */
@@ -1482,14 +1347,6 @@ fun hiddenSvcList(ctx: Context): List<String> {
         setHiddenSvcList(ctx, cur)
     }
 
-    /** 「已隐藏」分组是否展开。默认折叠。 */
-    fun hiddenExpanded(ctx: Context): Boolean =
-        p(ctx).getBoolean("svc_hidden_expanded", false)
-
-    fun setHiddenExpanded(ctx: Context, v: Boolean) {
-        p(ctx).edit().putBoolean("svc_hidden_expanded", v).apply()
-    }
-
     // ---------- 读屏轮询 ----------
 
     /**
@@ -1552,9 +1409,6 @@ fun hiddenSvcList(ctx: Context): List<String> {
             .apply()
         Diag.log("companion", "list=${list.size}：${list.joinToString(",")}")
     }
-
-    fun isCompanion(ctx: Context, comp: String): Boolean =
-        companionList(ctx).any { SvcRepo.normalize(it) == SvcRepo.normalize(comp) }
 
     /** 累加某个统计项（内部用，键名集中在这里，避免各处手写字符串） */
     fun bump(ctx: Context, key: String) {

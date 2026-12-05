@@ -1,6 +1,5 @@
 package com.merin.a11yguard2
 
-import kotlin.math.abs
 
 /**
  * 摇一摇检测 —— Square Seismic 原版算法移植。
@@ -233,13 +232,6 @@ object ShakeLogic {
             Mode.RAW -> 26.0f - (l - 1) * (12.0f / 9f)
         }
         return Math.round(v)
-    }
-
-    /** 当前档位对应的阈值（诊断显示用）。 */
-    fun thresholdLabel(level: Int): String {
-        val t = thresholdForSensitivity(level)
-        val m = if (mode == Mode.LINEAR) "线性" else "含重力"
-        return "${t}m/s²（$m）"
     }
 
     /** 兼容旧命名。 */

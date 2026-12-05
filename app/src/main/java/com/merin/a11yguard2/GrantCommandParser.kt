@@ -1,17 +1,5 @@
 package com.merin.a11yguard2
 
-import android.content.ClipboardManager
-import android.content.Context
-import android.os.Bundle
-import android.text.InputType
-import android.view.Gravity
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
 /**
  * 授权命令窗口 —— 粘贴 adb 命令即可检测并引导激活。

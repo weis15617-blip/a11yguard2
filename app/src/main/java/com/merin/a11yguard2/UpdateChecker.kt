@@ -311,11 +311,4 @@ object UpdateChecker {
         return major * 10000 + minor * 100 + patch
     }
 
-    /** 反推：versionCode → 语义版本（用于生成 build.gradle 的值）。 */
-    fun tagFromVersionCode(code: Int): String {
-        val major = code / 10000
-        val minor = (code % 10000) / 100
-        val patch = code % 100
-        return "$major.$minor.$patch"
-    }
 }

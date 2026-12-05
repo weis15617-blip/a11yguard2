@@ -1,10 +1,7 @@
 package com.merin.a11yguard2
 
 import android.text.InputType
-import android.app.Activity
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -32,9 +29,7 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Switch
 import rikka.shizuku.Shizuku
-import android.widget.CheckBox
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
@@ -206,6 +201,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         super.onCreate(savedInstanceState)
+        // 刷新动态快捷方式（长按 App 图标 → 拖到桌面）
+        runCatching { ShortcutPublisher.refresh(this) }
         Diag.init(this)
         ToggleRouter.ensureDefaultMode(this)
         // 打开 App 先按用户意图补回（后台线程，避免主线程卡住），补完立刻刷新界面
@@ -1227,7 +1224,17 @@ class MainActivity : AppCompatActivity() {
         }
         rotateRow.isLongClickable = true
         rotateRow.setOnLongClickListener {
-            showRotateGesturePicker()
+            // 长按弹菜单：绑定手势 / 发送到桌面
+            androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
+                .setTitle("轮询服务")
+                .setItems(arrayOf("绑定到手势", "发送「轮询读屏」到桌面")) { _, which ->
+                    when (which) {
+                        0 -> showRotateGesturePicker()
+                        1 -> requestPinRotateShortcut()
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
             true
         }
         rotateRow.contentDescription = "轮询服务，${rotateSummary()}。点击选择读屏，长按绑定手势"
@@ -1426,61 +1433,82 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // 当前位置标记
-        val cur = when {
-            AppSettings.shakeTarget(this) == AppSettings.ACT_ROTATE -> "摇一摇"
-            AppSettings.volUpTarget(this) == AppSettings.ACT_ROTATE -> "双击上键"
-            AppSettings.volUpTripleTarget(this) == AppSettings.ACT_ROTATE -> "三击上键"
-            AppSettings.volDownTarget(this) == AppSettings.ACT_ROTATE -> "双击下键"
-            AppSettings.volDownTripleTarget(this) == AppSettings.ACT_ROTATE -> "三击下键"
-            AppSettings.backTapTarget(this) == AppSettings.ACT_ROTATE -> "背面敲击"
-            else -> "未绑定"
+        // ══ 全部 14 种手势 ══
+        //
+        // 每一项：显示名 + 是否已绑定 + 读取/写入方法
+        // 用 List 保持顺序稳定，用户每次打开看到的位置一样。
+        data class G(
+            val name: String,
+            val get: () -> String,
+            val set: (String) -> Unit
+        )
+
+        val gestures = listOf(
+            G("摇一摇",
+                { AppSettings.shakeTarget(this) },
+                { prefs.edit().putString("shake_target", it).apply() }),
+            G("双击上键",
+                { AppSettings.volUpTarget(this) },
+                { prefs.edit().putString("volup_target", it).apply() }),
+            G("三击上键",
+                { AppSettings.volUpTripleTarget(this) },
+                { prefs.edit().putString("volup_triple_target", it).apply() }),
+            G("双击下键",
+                { AppSettings.volDownTarget(this) },
+                { prefs.edit().putString("voldown_target", it).apply() }),
+            G("三击下键",
+                { AppSettings.volDownTripleTarget(this) },
+                { prefs.edit().putString("voldown_triple_target", it).apply() })
+        ) + (2..10).map { n ->
+            G("背面敲击 $n 次",
+                { AppSettings.backTapTargetFor(this, n) },
+                { v -> AppSettings.setBackTapTargetFor(this, n, v) })
         }
 
-        val opts = arrayOf(
-            "摇一摇",
-            "双击上键",
-            "三击上键",
-            "双击下键",
-            "三击下键",
-            "背面敲击（2 次）",
-            "解除绑定"
-        )
-        val checked = opts.indexOfFirst {
-            it.startsWith(cur) || (cur == "未绑定" && it == "解除绑定")
-        }
+        val names = gestures.map { it.name }.toTypedArray()
+        val checked = gestures.map {
+            it.get() == AppSettings.ACT_ROTATE
+        }.toBooleanArray()
 
         androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("轮询绑定到哪个手势？（当前：$cur）")
-            .setSingleChoiceItems(opts, checked) { d, which ->
-                when (which) {
-                    0 -> prefs.edit().putString("shake_target", AppSettings.ACT_ROTATE).apply()
-                    1 -> prefs.edit().putString("volup_target", AppSettings.ACT_ROTATE).apply()
-                    2 -> prefs.edit().putString("volup_triple_target", AppSettings.ACT_ROTATE).apply()
-                    3 -> prefs.edit().putString("voldown_target", AppSettings.ACT_ROTATE).apply()
-                    4 -> prefs.edit().putString("voldown_triple_target", AppSettings.ACT_ROTATE).apply()
-                    5 -> AppSettings.setBackTapTargetFor(this, 2, AppSettings.ACT_ROTATE)
-                    6 -> {
-                        // 解除：把所有指向 ACT_ROTATE 的手势清空
-                        val sp = prefs.edit()
-                        if (AppSettings.shakeTarget(this) == AppSettings.ACT_ROTATE)
-                            sp.putString("shake_target", "")
-                        if (AppSettings.volUpTarget(this) == AppSettings.ACT_ROTATE)
-                            sp.putString("volup_target", "")
-                        if (AppSettings.volUpTripleTarget(this) == AppSettings.ACT_ROTATE)
-                            sp.putString("volup_triple_target", "")
-                        if (AppSettings.volDownTarget(this) == AppSettings.ACT_ROTATE)
-                            sp.putString("voldown_target", "")
-                        if (AppSettings.volDownTripleTarget(this) == AppSettings.ACT_ROTATE)
-                            sp.putString("voldown_triple_target", "")
-                        if (AppSettings.backTapTargetFor(this, 2) == AppSettings.ACT_ROTATE)
-                            AppSettings.setBackTapTargetFor(this, 2, "")
-                        sp.apply()
+            .setTitle("轮询绑定到哪些手势？（可多选）")
+            .setMultiChoiceItems(names, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton("保存") { _, _ ->
+                var added = 0
+                var removed = 0
+                gestures.forEachIndexed { idx, g ->
+                    val wantRotate = checked[idx]
+                    val isRotate = g.get() == AppSettings.ACT_ROTATE
+                    if (wantRotate && !isRotate) {
+                        g.set(AppSettings.ACT_ROTATE)
+                        added++
+                    } else if (!wantRotate && isRotate) {
+                        g.set("")
+                        removed++
                     }
                 }
-                Diag.log("rotate", "绑定手势 -> ${opts[which]}")
-                toast("${opts[which]} 已设置为轮询")
-                d.dismiss()
+                Diag.log("rotate", "手势绑定：新增 $added 个，解除 $removed 个")
+                toast(
+                    when {
+                        added > 0 && removed > 0 -> "已更新手势绑定"
+                        added > 0 -> "已绑定 $added 个手势到轮询"
+                        removed > 0 -> "已解除 $removed 个手势"
+                        else -> "没有变化"
+                    }
+                )
+            }
+            .setNeutralButton("全部解除") { _, _ ->
+                var n = 0
+                gestures.forEach { g ->
+                    if (g.get() == AppSettings.ACT_ROTATE) {
+                        g.set("")
+                        n++
+                    }
+                }
+                Diag.log("rotate", "全部解除：$n 个")
+                toast(if (n > 0) "已解除 $n 个手势" else "本来就没绑定")
             }
             .setNegativeButton("取消", null)
             .show()
@@ -1618,6 +1646,8 @@ class MainActivity : AppCompatActivity() {
                     .filter { checks[it]?.isChecked == true }
                 AppSettings.setRotateList(this, picked)
                 Diag.log("rotate", "保存轮询列表：${picked.size} 个")
+                // 轮询列表变了 → 同步刷新动态快捷方式
+                ShortcutPublisher.refresh(this)
                 toast(if (picked.isEmpty()) "已清空轮询列表" else "已选择 ${picked.size} 个读屏")
                 window.decorView.post { invalidateCurrentPage() }
                 if (::svcList.isInitialized) fillServices()
@@ -3841,6 +3871,9 @@ class MainActivity : AppCompatActivity() {
      * 找不到就退回 App 图标。
      */
     private fun buildShortcutIcon(comp: String): android.graphics.drawable.Icon {
+        if (comp.isEmpty()) {
+            return android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_launcher)
+        }
         val norm = SvcRepo.normalize(comp)
         val drawable = runCatching {
             SvcRepo.all(this, userOnly = false)
@@ -3864,40 +3897,153 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-private fun requestPinShortcut(comp: String, label: String) {
+
+    /**
+     * 把「轮询下一个读屏」做成桌面图标。
+     *
+     * 用户原话：「必须要加呀」（指发送轮询到桌面）
+     *
+     * 点这个图标 = 按轮询列表切到下一个读屏，
+     * 与敲击/摇一摇触发 act:rotate 完全等效。
+     */
+    private fun requestPinRotateShortcut() {
+        if (AppSettings.rotateList(this).isEmpty()) {
+            toast("请先点「轮询服务」勾选至少一个读屏")
+            return
+        }
+        ShortcutPublisher.refresh(this)
+
         val sm = runCatching {
             getSystemService(android.content.pm.ShortcutManager::class.java)
         }.getOrNull()
         if (sm == null) {
-            toast("本机不支持创建快捷方式")
-            return
-        }
-        if (!sm.isRequestPinShortcutSupported) {
-            toast("桌面不支持固定快捷方式，请手动添加到桌面")
+            toast("本机不支持快捷方式")
             return
         }
 
-        // 指向 BroadcastReceiver 而非 Activity —— 零窗口、零动画、不闪屏
-        val intent = Intent(this, ShortcutReceiver::class.java).apply {
-            action = ShortcutReceiver.ACTION_TOGGLE
-            putExtra(ShortcutReceiver.EXTRA_COMP, comp)
-            putExtra(ShortcutReceiver.EXTRA_LABEL, label)
+        val intent = Intent(this, ShortcutActivity::class.java).apply {
+            action = "com.merin.a11yguard2.action.ROTATE"
+            putExtra(ShortcutActivity.EXTRA_ROTATE, true)
         }
-
-        val info = android.content.pm.ShortcutInfo.Builder(
-            this,
-            "svc_" + comp.hashCode().toString(16)
-        )
-            .setShortLabel(label.take(8))
-            .setLongLabel(label)
-            .setIcon(buildShortcutIcon(comp))
+        val info = android.content.pm.ShortcutInfo.Builder(this, "pin_rotate")
+            .setShortLabel("轮询读屏")
+            .setLongLabel("轮询切换到下一个读屏")
+            .setIcon(android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_launcher))
             .setIntent(intent)
+            .setActivity(android.content.ComponentName(this, MainActivity::class.java))
             .build()
 
-        val ok = runCatching { sm.requestPinShortcut(info, null) }.getOrDefault(false)
-        toast(if (ok) "已发送到桌面：$label" else "创建失败，请手动添加")
-        Diag.log("shortcut", "request comp=$comp ok=$ok")
+        val ok = runCatching { sm.requestPinShortcut(info, null) }
+            .onFailure { Diag.log("shortcut", "rotate 异常: " + it.message) }
+            .getOrDefault(false)
+
+        Diag.log("shortcut", "rotate requestPin ok=" + ok)
+        toast(if (ok) "请点系统弹框的「添加」" else "系统不允许自动添加")
     }
+
+private fun requestPinShortcut(comp: String, label: String) {
+        // ══ 实测 ColorOS 到底返什么 ══
+        //
+        // 之前 dump 到 Calls: 0，是因为 isRequestPinShortcutSupported
+        // 返回 false 提前 return 了。这里去掉判断，强制调用并把
+        // 返回值/异常全打进日志。
+        ShortcutPublisher.refresh(this)
+
+        val sm = runCatching {
+            getSystemService(android.content.pm.ShortcutManager::class.java)
+        }.getOrNull()
+
+        if (sm == null) {
+            Diag.log("shortcut", "ShortcutManager null")
+            toast("本机不支持快捷方式")
+            return
+        }
+
+        val supported = runCatching { sm.isRequestPinShortcutSupported }
+            .onFailure { Diag.log("shortcut", "isSupported 异常: " + it.message) }
+            .getOrDefault(false)
+        Diag.log("shortcut", "isRequestPinShortcutSupported=" + supported)
+
+        val intent = Intent(this, ShortcutActivity::class.java).apply {
+            action = "com.merin.a11yguard2.action.TOGGLE"
+            putExtra(ShortcutActivity.EXTRA_COMP, comp)
+            putExtra(ShortcutActivity.EXTRA_LABEL, label)
+        }
+        val id = "pin_" + comp.hashCode().toString(16)
+
+        val info = runCatching {
+            android.content.pm.ShortcutInfo.Builder(this, id)
+                .setShortLabel(label.take(8))
+                .setLongLabel(label)
+                .setIcon(buildShortcutIcon(comp))
+                .setIntent(intent)
+                .setActivity(android.content.ComponentName(this, MainActivity::class.java))
+                .build()
+        }.onFailure { Diag.log("shortcut", "build 异常: " + it.message) }.getOrNull()
+
+        if (info == null) {
+            toast("创建快捷方式信息失败")
+            return
+        }
+
+        val ok = runCatching { sm.requestPinShortcut(info, null) }
+            .onFailure { Diag.log("shortcut", "requestPinShortcut 异常: " + it.message) }
+            .getOrDefault(false)
+
+        Diag.log("shortcut", "requestPinShortcut ok=" + ok + " supported=" + supported)
+        toast(
+            if (ok) "请点系统弹框的「添加」"
+            else "系统不允许自动添加（supported=" + supported + "）"
+        )
+    }
+
+    /**
+     * 给出「从桌面添加」的操作指引。
+     *
+     * 这是 ColorOS Android 16 上唯一能真正创建桌面快捷方式的路径。
+     */
+    
+
+    /**
+     * 老式桌面快捷方式（INSTALL_SHORTCUT 广播）。
+     *
+     * 这是 ColorOS 上唯一可靠的自动添加方式：
+     * 广播由 com.android.launcher 直接接收并创建图标。
+     *
+     * 注意：Android 8.0 起这个广播被标记 deprecated，但国内 ROM
+     * （ColorOS / MIUI / EMUI / Flyme）的 launcher 全都还在监听它。
+     */
+    
+
+    /** 取服务的图标 Drawable（找不到返回 null）。 */
+    
+
+    /** Drawable 转 Bitmap（老式快捷方式要求 Bitmap 或 Resource）。 */
+    
+
+    /**
+     * 创建桌面快捷方式（三级降级）。
+     *
+     * ══ 为什么需要降级 ══
+     *
+     * 实测 ColorOS（Android 16）：
+     *   requestPinShortcut() 不弹确认框、不创建图标，
+     *   dumpsys shortcut 里 Calls: 0，launcher 没处理这个请求。
+     *
+     * 三级策略：
+     *   ① ShortcutManager.requestPinShortcut（原生 API，Android 8+）
+     *   ② INSTALL_SHORTCUT 广播（老式 API，ColorOS/MIUI/EMUI 都支持）
+     *   ③ 都失败 → Toast 提示手动添加
+     */
+    
+
+    /**
+     * 桌面不支持自动添加快捷方式时，给出可操作的手动指引。
+     *
+     * ColorOS 部分版本把 requestPinShortcut 和 INSTALL_SHORTCUT 都禁了，
+     * 只能手动添加。这里告诉用户具体怎么点。
+     */
+    
 
 private fun openBatteryOptimization() {
         val ok = runCatching {

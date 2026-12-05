@@ -50,29 +50,6 @@ object TalkBackPlace {
         return SecureList.split(raw).any { SvcRepo.normalize(it) == target }
     }
 
-    /**
-     * 纯逻辑：算出目标 enabled_accessibility_services 串，其它服务条目原样保留、顺序不变。
-     * - 未装真 TalkBack：开 = 壳服务 + 真身组件串；关 = 两者都删（该串不可能是合法用户项）。
-     * - 已装真 TalkBack：只增删壳服务；真身组件串原样保留（可能是用户自己开的读屏）。
-     */
-    fun plan(raw: String, on: Boolean, installed: Boolean): String {
-        val shell = SvcRepo.normalize(SHELL_COMP)
-        val tb = SvcRepo.normalize(TB_COMP)
-        val keep = SecureList.split(raw).filter { c ->
-            val n = SvcRepo.normalize(c)
-            when {
-                n == shell -> false
-                n == tb -> installed
-                else -> true
-            }
-        }.toMutableList()
-        if (on) {
-            keep.add(shell)
-            if (!installed) keep.add(tb)
-        }
-        return keep.joinToString(":")
-    }
-
     fun verify(raw: String, on: Boolean, installed: Boolean): Boolean =
         if (on) has(raw, SHELL_COMP) && (installed || has(raw, TB_COMP))
         else !has(raw, SHELL_COMP) && (installed || !has(raw, TB_COMP))

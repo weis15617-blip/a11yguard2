@@ -30,8 +30,8 @@ android {
         minSdk = 26
         targetSdk = 34
         // 3.0.0：新增语音控制（系统辅助应用+自定义关键词）；修重命名不刷新；震动改预定义效果
-        versionCode = 50000
-        versionName = "5.0.0"
+        versionCode = 80000
+        versionName = "8.0.0"
 
         // ── 内置更新源（编译期注入）──
         //

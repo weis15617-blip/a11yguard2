@@ -3,6 +3,9 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- 老式桌面快捷方式（ColorOS/MIUI 等国内 ROM 用这个） -->
+    <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
+    <uses-permission android:name="com.android.launcher.permission.UNINSTALL_SHORTCUT" />
     <!--
       网络权限仅用于「检查更新」与下载新版 APK（设置页可完全关闭）。
       除此之外应用不联网：不上传设备信息、不使用统计 SDK。
@@ -88,18 +91,15 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
-        <!-- 桌面快捷方式入口：BroadcastReceiver，不创建窗口，零闪烁 -->
-        <receiver
-            android:name=".ShortcutReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.merin.a11yguard2.SHORTCUT_TOGGLE" />
-            </intent-filter>
-        </receiver>
-
-
-        
-        <!--
+        <!-- 桌面快捷方式入口（启动器只认 Activity） -->
+        <activity
+            android:name=".ShortcutActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/ShortcutInvisibleTheme" />
+<!--
           语音控制页。
 
           intent-filter 让本应用可以被系统当作「辅助应用（Assist）」唤起：
@@ -184,6 +184,23 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="accessibility_guard_keepalive" />
         </service>
+        <!-- 通知栏磁贴：静默切换读屏，零窗口零闪烁 -->
+        <service
+            android:name=".ReaderTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher"
+            android:label="切换读屏"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+        <!-- 快捷方式执行者：零窗口 Service，不产生任何视觉跳变 -->
+        <service
+            android:name=".SwitchService"
+            android:exported="false" />
+
+
 
         <receiver
             android:name=".BootReceiver"

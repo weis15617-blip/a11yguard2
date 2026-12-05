@@ -10,7 +10,6 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.PowerManager
-import android.os.SystemClock
 import kotlin.math.sqrt
 
 /**

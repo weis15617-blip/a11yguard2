@@ -384,121 +384,6 @@ object AssistantBridge {
         val installed: Boolean
     )
 
-    /**
-     * 扫描本机所有可能的助手/输入法，返回应用名 + 图标。
-     *
-     * 来源合并：
-     *   · ACTION_ASSIST / ACTION_VOICE_COMMAND 的响应者
-     *   · 当前默认助手
-     *   · 内置常见助手表（只保留本机真的装了的）
-     *   · 所有输入法
-     *
-     * 给用户的是「应用名」，不是包名 —— 普通人只认得名字。
-     */
-    fun listAssistantCandidates(ctx: android.content.Context): List<AssistantEntry> {
-        val pm = ctx.packageManager
-        val out = LinkedHashMap<String, AssistantEntry>()
-
-        // 用户自定义的显示名
-        val aliases = runCatching { AppSettings.assistantAliases(ctx) }.getOrDefault(emptyMap())
-
-        fun addPkg(pkg: String) {
-            if (pkg.isEmpty() || out.containsKey(pkg)) return
-            val installed = runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess
-            if (!installed) return
-            // 优先用用户自定义的名字
-            val label = aliases[pkg] ?: runCatching {
-                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-            }.getOrDefault(pkg)
-            val icon = runCatching {
-                pm.getApplicationIcon(pkg)
-            }.getOrNull()
-            out[pkg] = AssistantEntry(pkg, label, icon, true)
-        }
-
-        // 1) 响应助手意图的
-        runCatching {
-            pm.queryIntentActivities(
-                android.content.Intent(android.content.Intent.ACTION_ASSIST), 0
-            ).forEach { ri -> ri.activityInfo?.packageName?.let { addPkg(it) } }
-        }
-        runCatching {
-            pm.queryIntentActivities(
-                android.content.Intent(android.content.Intent.ACTION_VOICE_COMMAND), 0
-            ).forEach { ri -> ri.activityInfo?.packageName?.let { addPkg(it) } }
-        }
-
-        // 2) 默认助手
-        runCatching {
-            val def = android.provider.Settings.Secure.getString(
-                ctx.contentResolver, "assistant"
-            )
-            if (!def.isNullOrEmpty() && def.contains('/')) {
-                addPkg(def.substringBefore('/'))
-            }
-        }
-
-        // 3) **所有注册的输入法**（这是之前漏掉的渠道）
-        //
-        // 实测本机有 7 个输入法，但只查 ACTION_ASSIST 时一个都找不到 ——
-        // 输入法不声明助手意图。必须查 InputMethodManager。
-        runCatching {
-            val imm = ctx.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-            imm?.inputMethodList?.forEach { info ->
-                info.packageName?.let { addPkg(it) }
-            }
-        }
-        runCatching {
-            val def = android.provider.Settings.Secure.getString(
-                ctx.contentResolver,
-                android.provider.Settings.Secure.DEFAULT_INPUT_METHOD
-            )
-            if (!def.isNullOrEmpty() && def.contains('/')) {
-                addPkg(def.substringBefore('/'))
-            }
-        }
-
-        // 4) ACTION_PROCESS_TEXT —— 有些语音工具用它提供"处理选中文字"
-        runCatching {
-            pm.queryIntentActivities(
-                android.content.Intent(android.content.Intent.ACTION_PROCESS_TEXT)
-                    .setType("text/plain"), 0
-            ).forEach { ri -> ri.activityInfo?.packageName?.let { addPkg(it) } }
-        }
-
-        // 5) 内置常见表（只加本机装了的）
-        KNOWN_ASSISTANT_PKGS.forEach { addPkg(it) }
-
-        // ── 过滤：辅助功能全显示 ──
-        //
-        // 用户要求："把辅助功能都显示全，应该就差不多了，自己勾选。"
-        //
-        // 判据不是包名白名单，而是「这个 App 有没有无障碍服务」——
-        // 有服务的 App 就是"辅助功能"，全列出来让用户自己勾。
-        //
-        // 这样冷门读屏软件也能出现，不依赖我们的白名单是否完整。
-
-        // 哪些包有无障碍服务（从 SvcRepo 拿，它是权威来源）
-        val svcPkgs = runCatching {
-            SvcRepo.all(ctx).map { it.pkg }.toSet()
-        }.getOrDefault(emptySet())
-
-        // 用户已勾选的（避免加了以后看不见）
-        val picked = runCatching { AppSettings.assistantPkgs(ctx) }
-            .getOrDefault(emptyList()).toSet()
-
-        return out.values
-            .filter { e ->
-                // ① 有可���障碍服务 → 辅助功能，显示
-                svcPkgs.contains(e.pkg)
-                // ② 白名单里的读屏软件（服务列表可能拿不到）
-                || isScreenReader(e.pkg)
-                // ③ 用户已勾选
-                || picked.contains(e.pkg)
-            }
-            .sortedBy { it.label }
-    }
-
         /**
      * 动态扫描本机真正存在的助手包名。
      *
@@ -540,44 +425,6 @@ object AssistantBridge {
         found.remove(ctx.packageName)
 
         return found.toList()
-    }
-
-    /**
-     * 按关键词搜索本机所有应用，找可能是语音助手/输入法的。
-     *
-     * 用途：自动发现漏了某个 App 时，用户输入名字的一部分就能找到它。
-     *
-     * 匹配范围：应用名 + 包名，都做不区分大小写的包含匹配。
-     */
-    fun searchAssistants(ctx: android.content.Context, query: String): List<AssistantEntry> {
-        val q = query.trim()
-        if (q.isEmpty()) return emptyList()
-        val pm = ctx.packageManager
-        val ql = q.lowercase()
-        val aliases = runCatching { AppSettings.assistantAliases(ctx) }.getOrDefault(emptyMap())
-
-        return runCatching {
-            pm.getInstalledApplications(0)
-        }.getOrDefault(emptyList())
-            .mapNotNull { ai ->
-                val pkg = ai.packageName ?: return@mapNotNull null
-                val label = runCatching {
-                    pm.getApplicationLabel(ai).toString()
-                }.getOrDefault(pkg)
-                val alias = aliases[pkg].orEmpty()
-                val hit = label.lowercase().contains(ql)
-                    || pkg.lowercase().contains(ql)
-                    || alias.lowercase().contains(ql)
-                    || pinyinInitials(label).contains(ql)
-                if (!hit) return@mapNotNull null
-                AssistantEntry(
-                    pkg = pkg,
-                    label = alias.ifEmpty { label },
-                    icon = runCatching { pm.getApplicationIcon(pkg) }.getOrNull(),
-                    installed = true
-                )
-            }
-            .sortedBy { it.label }
     }
 
         /**
@@ -747,126 +594,6 @@ object AssistantBridge {
      *   ② 不同关键词之间至少 1.2 秒
      *   ③ 多个关键词同时出现时取最长的
      */
-    /**
-     * 处理 SpeechRecognizer 识别到的文字。
-     *
-     * 和读屏路径走同一套关键词匹配，但**不做"独立成段"限制** ——
-     * 语音识别的结果是自然语句（"启动解说"），不是界面上的碎片文字，
-     * 所以直接包含匹配即可。
-     *
-     * @return 是否命中并执行
-     */
-    /**
-     * 直接按关键词匹配并执行 —— 不再检查唤醒词。
-     *
-     * 供 Vosk 调用：Vosk 层（pickBestKeyword）已经做过唤醒词判断，
-     * 这里只需要「关键词 → 动作」的查找。
-     *
-     * 踩过的坑：原来 Vosk 传 "解说" 给 matchRecognizedText，
-     * 而它内部又要求有唤醒词 → 双重检查导致永远失败。
-     *
-     * @return 是否命中并执行
-     */
-    fun matchKeywordDirect(keyword: String, onAction: (String, String) -> Unit): Boolean {
-        val ctx = appContext
-        if (ctx == null) {
-            Diag.log("voice", "matchKeywordDirect: appContext 为 null")
-            return false
-        }
-        val k = keyword.trim().replace(" ", "").lowercase()
-        if (k.isEmpty()) return false
-
-        val disabled = AppSettings.disabledPhrases(ctx)
-        val hit = AppSettings.voiceKeywordsNormalized(ctx)
-            .firstOrNull { triple ->
-                triple.first.isNotEmpty() &&
-                    triple.first !in disabled &&
-                    (k == triple.first || k.contains(triple.first))
-            } ?: run {
-                Diag.log("voice", "matchKeywordDirect: 没找到「$keyword」")
-                return false
-            }
-
-        val phrase = hit.second
-        val action = hit.third
-        val now = System.currentTimeMillis()
-
-        // 同词冷却 2500ms（防重复触发）
-        synchronized(fireLock) {
-            val last = keywordLastAt[phrase] ?: 0L
-            if (last > 0 && now - last < 2500L) {
-                Diag.log("voice", "冷却中：$phrase（${now - last}ms）")
-                return false
-            }
-            keywordLastAt[phrase] = now
-        }
-
-        Diag.log("voice", "★命中「$phrase」→ $action")
-        lastResult = "$phrase → $action"
-        lastResultAt = now
-        runCatching { onAction(phrase, action) }
-            .onFailure { lastError = it.toString() }
-        return true
-    }
-
-        fun matchRecognizedText(text: String, onAction: (String, String) -> Unit): Boolean {
-        val ctx = appContext
-        if (ctx == null) {
-            Diag.log("voice", "matchRecognizedText: appContext 为 null，退出")
-            return false
-        }
-        val t = text.trim()
-        if (t.isEmpty()) return false
-
-        // 唤醒词过滤
-        val wake = if (AppSettings.voiceWakeEnabled(ctx)) AppSettings.voiceWakeWord(ctx) else ""
-        val scan = if (wake.isEmpty()) {
-            t
-        } else {
-            val norm = t.replace(" ", "").lowercase()
-            val wn = wake.replace(" ", "").lowercase()
-            val at = norm.indexOf(wn)
-            if (at < 0) {
-                Diag.log("voice", "未听到唤醒词「$wake」")
-                return false
-            }
-            norm.substring(at + wn.length)
-        }
-
-        // 关键词匹配（包含即可，语音识别结果是完整句子）
-        val disabled = AppSettings.disabledPhrases(ctx)
-        val hit = AppSettings.voiceKeywordsNormalized(ctx)
-            .firstOrNull { triple ->
-                triple.first.isNotEmpty() &&
-                    triple.first !in disabled &&
-                    scan.contains(triple.first)
-            } ?: run {
-                Diag.log("voice", "没匹配到关键词 | 原文=${t.take(24)} | scan=${scan.take(24)}")
-                return false
-            }
-
-        val phrase = hit.second
-        val action = hit.third
-        val now = System.currentTimeMillis()
-
-        // 同词冷却
-        synchronized(fireLock) {
-            val last = keywordLastAt[phrase] ?: 0L
-            if (last > 0 && now - last < 2500L) {
-                Diag.log("voice", "冷却中：$phrase")
-                return false
-            }
-            keywordLastAt[phrase] = now
-        }
-
-        Diag.log("voice", "★命中「$phrase」→ $action")
-        lastResult = "$phrase → $action"
-        lastResultAt = now
-        runCatching { onAction(phrase, action) }
-            .onFailure { lastError = it.toString() }
-        return true
-    }
-
         /** 供无障碍服务在延迟重试时直接喂文本。 */
     fun fireText(raw: String, pkg: String, onAction: (String, String) -> Unit): Boolean {
         if (raw.isEmpty()) return false
@@ -1317,16 +1044,6 @@ object AssistantBridge {
     private const val TRACE_MAX = 30
     private val traces = java.util.ArrayDeque<Trace>()
 
-    /** 取最近记录（新→旧）。 */
-    fun recentTraces(): List<Trace> = synchronized(traces) {
-        traces.toList().reversed()
-    }
-
-    /** 清空诊断记录。 */
-    fun clearTraces() {
-        synchronized(traces) { traces.clear() }
-    }
-
     private fun addTrace(t: Trace) {
         synchronized(traces) {
             traces.addLast(t)
@@ -1351,17 +1068,4 @@ object AssistantBridge {
     var lastError: String = ""
         private set
 
-    /** 清空结果反馈。 */
-    fun clearResult() {
-        lastResult = ""
-        lastError = ""
-        lastResultAt = 0L
-    }
-
-        /** 清空去重状态（切换助手或关闭功能时调用）。 */
-    fun resetSeen() {
-        keywordLastAt.clear()
-        lastAnyFireAt = 0L
-        lastKeyword = ""
-    }
 }

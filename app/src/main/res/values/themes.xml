@@ -86,4 +86,54 @@
         <item name="trackTint">@color/switch_track</item>
     </style>
 
+
+    <!-- 桌面快捷方式专用：全透明，无可视窗口 -->
+    <style name="ShortcutTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+
+    <!-- 桌面快捷方式专用：完全不创建窗口（物理上不可能闪屏）
+         注意：NoDisplay 要求 onResume 前必须 finish()，所以 ShortcutActivity
+         在 onCreate 最前面就 finish，实际操作丢后台线程。 -->
+    <!-- 桌面快捷方式专用主题。
+         
+         踩过的坑：
+         · Theme.NoDisplay 的语义是「不显示」，系统会强制 windowBackground
+           为不透明色 → 用户看到黑屏一闪。实测 APK 里编译结果是
+           0x01010054=@0x0106000d（不透明色），transparent 覆盖无效。
+         · Theme.Translucent 仍创建正常尺寸的窗口 → 闪。
+         
+         正解：普通主题 + 完全透明的背景 + 无动画 + 不拦截触摸。
+         窗口确实会创建，但**不绘制任何像素**，视觉上与没启动一样。 -->
+    <!-- 桌面快捷方式专用：全透明 + 无动画 + 最小尺寸。
+         
+         踩过的坑：
+         · Theme.NoDisplay 强制不透明背景（APK 实测 0x01010054=@0x0106000d
+           是不透明色），transparent 被覆盖 → 黑屏一闪。
+         · Theme.Translucent 不设 windowIsFloating 时窗口铺满全屏 → 闪。
+         
+         当前配置：Translucent + 全透明背景 + 无任何动画 + floating，
+         配合 ShortcutActivity 里 window.setLayout(1,1) + alpha=0，
+         屏幕上不产生任何可感知的像素变化。 -->
+    <style name="ShortcutInvisibleTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowCloseOnTouchOutside">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">never</item>
+        <item name="android:windowMinWidthMinor">1px</item>
+        <item name="android:windowMinWidthMajor">1px</item>
+        <item name="android:windowNoDisplay">false</item>
+    </style>
 </resources>
