@@ -2702,8 +2702,10 @@ class MainActivity : AppCompatActivity() {
         ))
 
         ll.addView(sectionTitle("备份与恢复"))
-        ll.addView(cardWrap(clickRow("导出备份") { showBackupExport() }))
-        ll.addView(cardWrap(clickRow("导入备份") { showBackupImport() }))
+        ll.addView(cardWrap(clickRow("打包备份到文件（ZIP）") { showZipBackup() }))
+        ll.addView(cardWrap(clickRow("从 ZIP 恢复") { showZipRestore() }))
+        ll.addView(cardWrap(clickRow("导出备份（剪贴板）") { showBackupExport() }))
+        ll.addView(cardWrap(clickRow("导入备份（粘贴）") { showBackupImport() }))
         return ScrollView(this).apply { addView(ll) }
     }
 
@@ -2847,6 +2849,136 @@ class MainActivity : AppCompatActivity() {
     // ──────────────────────────────────────────────────────────────
     // 备份与恢复
     // ──────────────────────────────────────────────────────────────
+
+
+    /**
+     * 打包备份到 ZIP 文件。
+     *
+     * 用户原话：「增加一个备份到系统目录，可以备份成一个压缩文件」
+     *
+     * 相比「导出备份（剪贴板）」：
+     *   · 一个文件装全部（设置 + 诊断日志 + 元信息）
+     *   · 压缩后体积减半
+     *   · 存到固定目录，多份带时间戳
+     */
+    private fun showZipBackup() {
+        // 先问要不要带诊断日志
+        MaterialAlertDialogBuilder(this)
+            .setTitle("打包备份")
+            .setMessage(
+                "会生成一个 zip 文件，包含：\n" +
+                    "· 全部设置（服务锁、轮询列表、手势绑定、附加服务…）\n" +
+                    "· 备份元信息（时间、版本、设备）\n" +
+                    "· 诊断日志（可选，便于排查问题）\n\n" +
+                    "保存位置：Android/data/com.merin.a11yguard2/files/Download/无障碍守护备份/"
+            )
+            .setPositiveButton("包含诊断日志") { _, _ ->
+                doZipBackup(includeDiag = true)
+            }
+            .setNeutralButton("只要设置") { _, _ ->
+                doZipBackup(includeDiag = false)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 后台执行打包。 */
+    private fun doZipBackup(includeDiag: Boolean) {
+        toast("正在打包…")
+        Thread {
+            val r = ZipBackup.export(this, includeDiag)
+            runOnUiThread {
+                if (r.ok) {
+                    val kb = r.bytes / 1024
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle("打包完成")
+                        .setMessage(
+                            "大小：${kb} KB\n\n" +
+                                "路径：\n${r.path}\n\n" +
+                                "换手机 / 重装后，用「从 ZIP 恢复」选这个文件即可。"
+                        )
+                        .setPositiveButton("知道了", null)
+                        .setNeutralButton("再打一份") { _, _ -> doZipBackup(includeDiag) }
+                        .show()
+                } else {
+                    toast("打包失败：" + r.message)
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * 从 ZIP 恢复。
+     *
+     * 列出已有备份供选择；若一个都没有，提示用户去文件管理器手动选。
+     */
+    private fun showZipRestore() {
+        val list = runCatching { ZipBackup.listBackups(this) }.getOrDefault(emptyList())
+
+        if (list.isEmpty()) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("没找到备份")
+                .setMessage(
+                    "在以下目录没找到 zip 备份：\n" +
+                        "Android/data/com.merin.a11yguard2/files/Download/无障碍守护备份/\n\n" +
+                        "请先用「打包备份到文件」生成一份，\n" +
+                        "或把备份 zip 复制到这个目录再回来。"
+                )
+                .setPositiveButton("知道了", null)
+                .show()
+            return
+        }
+
+        val names = list.map { f ->
+            val kb = f.length() / 1024
+            val time = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+                .format(java.util.Date(f.lastModified()))
+            "$time  ·  ${kb} KB"
+        }.toTypedArray()
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("选择要恢复的备份（${list.size} 个）")
+            .setItems(names) { _, which ->
+                val f = list[which]
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("确认恢复")
+                    .setMessage(
+                        "将从这份备份恢复全部设置：\n" +
+                            "${f.name}\n\n" +
+                            "⚠ 当前的设置会被覆盖。"
+                    )
+                    .setPositiveButton("恢复") { _, _ -> doZipRestore(f) }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 后台执行恢复。 */
+    private fun doZipRestore(f: java.io.File) {
+        toast("正在恢复…")
+        Thread {
+            val (ok, msg) = ZipBackup.import(this, f)
+            runOnUiThread {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle(if (ok) "恢复完成" else "恢复失败")
+                    .setMessage(msg)
+                    .setPositiveButton("重启应用") { _, _ ->
+                        if (ok) {
+                            // 完整重启，让所有设置生效
+                            val i = packageManager.getLaunchIntentForPackage(packageName)
+                            i?.addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(i)
+                            Runtime.getRuntime().exit(0)
+                        }
+                    }
+                    .setNegativeButton("稍后", null)
+                    .show()
+            }
+        }.start()
+    }
 
     /**
      * 导出全部设置。
