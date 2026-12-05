@@ -93,7 +93,33 @@ object SvcRepo {
         return "$pkg/$cls"
     }
 
-    fun enabledComps(ctx: Context): Set<String> {
+    
+    /**
+     * 判断某个组件是否已经在 enabled_accessibility_services 里。
+     *
+     * ══ 为什么不能直接 contains ══
+     *
+     * settings 里可能存短格式，也可能存全格式：
+     *   com.merin.a11yguard2/.TapAgentService                          （短）
+     *   com.merin.a11yguard2/com.merin.a11yguard2.TapAgentService      （全）
+     *
+     * 而 normalize() 会把短格式转成全格式。如果直接
+     *   rawSetting.contains(normalize(comp))
+     * 就会因为「全格式字符串不在原始文本里」而误判为"缺失"。
+     *
+     * 实测后果（ColorOS）：
+     *   每 6 分钟自检一次 → 每次都判定缺失 → 每次都写 settings
+     *   → 系统每次都弹「检测到无障碍守护获取无障碍权限」
+     *
+     * 正确做法：把 settings 拆成组件列表，逐个 normalize 后再比对。
+     */
+    fun isInSettings(rawSetting: String, comp: String): Boolean {
+        if (rawSetting.isBlank()) return false
+        val target = normalize(comp)
+        return rawSetting.split(':').any { normalize(it) == target }
+    }
+
+fun enabledComps(ctx: Context): Set<String> {
         val raw = runCatching {
             Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
         }.getOrNull().orEmpty()

@@ -44,7 +44,7 @@ class ShortcutReceiver : BroadcastReceiver() {
         }
 
         val pkg = comp.substringBefore('/')
-        val isReader = AssistantBridge.isScreenReader(pkg)
+        val isReader = AssistantBridge.isScreenReaderComp(comp)
         val enabled = SvcRepo.isEnabled(context, comp)
 
         Diag.log("shortcut", "tap comp=$comp isReader=$isReader enabled=$enabled")

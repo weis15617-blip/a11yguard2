@@ -892,8 +892,7 @@ class MainActivity : AppCompatActivity() {
                         // 读屏要互斥：开一个就关别的，否则会同时开两个读屏
                         // 用户原话：「长按这个图标啊，点击开启服务的时候，
                         //           会开启两个服务」——就是这个原因
-                        if (pkg in AssistantBridge.SCREEN_READERS ||
-                            AssistantBridge.isScreenReader(pkg)) {
+                        if (AssistantBridge.isScreenReaderComp(comp)) {
                             if (enabled) {
                                 toggleService(comp, false, label)
                             } else {
@@ -942,7 +941,7 @@ class MainActivity : AppCompatActivity() {
                 on = r.enabled
                 locked = AppSettings.isLocked(this@MainActivity, r.comp)
                 onToggle = {
-                    if (AssistantBridge.isScreenReader(r.pkg)) {
+                    if (AssistantBridge.isScreenReaderComp(r.comp)) {
                         // 读屏：开这个 = 关别的（互斥）
                         if (r.enabled) {
                             // 已开启 → 直接关闭（单选场景）
@@ -1234,6 +1233,35 @@ class MainActivity : AppCompatActivity() {
         rotateRow.contentDescription = "轮询服务，${rotateSummary()}。点击选择读屏，长按绑定手势"
         ll.addView(cardWrap(rotateRow))
 
+        // ── 附加服务 ──
+        // 用户原话：「有很多的读屏软件呢，它是要开启附加服务才能朗读更多的功能。
+        //           比如说天坦和心智无障碍手机助手，它们的辅助服务和主服务
+        //           都是可以同步运行的，所以说你增加一个这个辅助服务的开关。」
+        val companionRow = selectorRow("附加服务", companionSummary()) {
+            showCompanionPicker()
+        }
+        companionRow.isLongClickable = true
+        companionRow.setOnLongClickListener {
+            if (AppSettings.companionList(this).isEmpty()) {
+                toast("当前没有附加服务")
+            } else {
+                androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle("清空附加服务？")
+                    .setMessage("清空后，切换读屏时会关闭所有其他读屏服务。")
+                    .setPositiveButton("清空") { _, _ ->
+                        AppSettings.setCompanionList(this, emptyList())
+                        toast("已清空")
+                        window.decorView.post { invalidateCurrentPage() }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            true
+        }
+        companionRow.contentDescription =
+            "附加服务，${companionSummary()}。点击勾选，长按清空"
+        ll.addView(cardWrap(companionRow))
+
         svcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         ll.addView(svcList)
         fillServices()
@@ -1314,8 +1342,9 @@ class MainActivity : AppCompatActivity() {
      * 「其他辅助功能」折叠区里，想用展开就行，不需要先手动隐藏。
      */
     private fun fillServicesGrouped(rows: List<SvcRow>) {
-        val readers = rows.filter { AssistantBridge.isScreenReader(it.pkg) }
-        val others = rows.filter { !AssistantBridge.isScreenReader(it.pkg) }
+        // 按组件判断（不是包名）—— 同一个包里混着读屏和辅助服务
+        val readers = rows.filter { AssistantBridge.isScreenReaderComp(it.comp) }
+        val others = rows.filter { !AssistantBridge.isScreenReaderComp(it.comp) }
 
         if (readers.isNotEmpty()) {
             svcList.addView(sectionTitle("读屏软件（${readers.size}）"))
@@ -1374,7 +1403,7 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val all = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
             val readers = all
-                .filter { it.label.isNotBlank() && AssistantBridge.isScreenReader(it.pkg) }
+                .filter { it.label.isNotBlank() && AssistantBridge.isScreenReaderComp(it.comp) }
                 .sortedBy { it.label.lowercase() }
             runOnUiThread { buildRotateDialog(readers) }
         }.start()
@@ -1454,6 +1483,95 @@ class MainActivity : AppCompatActivity() {
                 d.dismiss()
             }
             .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ---------- 附加服务 ----------
+
+    /** 附加服务摘要，显示在设置行下方。 */
+    private fun companionSummary(): String {
+        val list = AppSettings.companionList(this)
+        if (list.isEmpty()) return "未选择（切换读屏会关闭所有其他服务）"
+        val names = list.map { SvcRepo.labelOf(this, it) }
+        return if (names.size <= 3) names.joinToString("、")
+        else names.take(2).joinToString("、") + " 等 ${names.size} 个"
+    }
+
+    /**
+     * 勾选附加服务。
+     *
+     * 列出**全部**服务（不只读屏），因为有些读屏的辅助服务
+     * 本身不在读屏白名单里（如天坦辅助服务、心智低视力助手）。
+     *
+     * 已勾选的排在最前，方便查看。
+     */
+    private fun showCompanionPicker() {
+        Thread {
+            val all = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
+                .filter { it.label.isNotBlank() && it.comp.contains('/') }
+            runOnUiThread { buildCompanionDialog(all) }
+        }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+    }
+
+    private fun buildCompanionDialog(all: List<SvcRow>) {
+        if (all.isEmpty()) {
+            toast("没有找到任何服务")
+            return
+        }
+        val chosen = AppSettings.companionList(this)
+            .map { SvcRepo.normalize(it) }.toMutableList()
+
+        // 已勾选的排前面
+        val sorted = all.sortedWith(
+            compareByDescending<SvcRow> { SvcRepo.normalize(it.comp) in chosen }
+                .thenBy { it.label.lowercase() }
+        )
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        box.addView(TextView(this).apply {
+            text = "勾选后，切换读屏时不会关闭这些服务。"
+            textSize = 13f
+            setTextColor(Color.parseColor(SUB))
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val checks = LinkedHashMap<String, androidx.appcompat.widget.AppCompatCheckBox>()
+        for (r in sorted) {
+            val norm = SvcRepo.normalize(r.comp)
+            val isReader = AssistantBridge.isScreenReaderComp(r.comp)
+            val cb = androidx.appcompat.widget.AppCompatCheckBox(this).apply {
+                text = r.label + (if (r.enabled) "（已开）" else "") +
+                    (if (isReader) "" else " · 辅助")
+                textSize = 15f
+                setTextColor(Color.parseColor(TEXT))
+                isChecked = norm in chosen
+                isFocusable = true
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+            }
+            checks[norm] = cb
+            box.addView(cb)
+        }
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("附加服务（不随读屏切换关闭）")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("保存") { _, _ ->
+                val picked = sorted
+                    .map { SvcRepo.normalize(it.comp) }
+                    .filter { checks[it]?.isChecked == true }
+                AppSettings.setCompanionList(this, picked)
+                toast(if (picked.isEmpty()) "已清空附加服务" else "已选 ${picked.size} 个附加服务")
+                window.decorView.post { invalidateCurrentPage() }
+            }
+            .setNegativeButton("取消", null)
+            .setNeutralButton("清空") { _, _ ->
+                AppSettings.setCompanionList(this, emptyList())
+                toast("已清空")
+                window.decorView.post { invalidateCurrentPage() }
+            }
             .show()
     }
 

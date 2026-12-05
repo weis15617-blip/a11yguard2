@@ -207,10 +207,24 @@ object Triggers {
         if (target.isEmpty()) return
         Thread {
             val normTarget = SvcRepo.normalize(target)
+            // 附加服务不参与互斥 —— 它们必须和主读屏同时运行
+            // 用户原话：「天坦和心智无障碍手机助手，它们的辅助服务和主服务
+            //           都是可以同步运行的」
+            val companions = AppSettings.companionList(ctx)
+                .map { SvcRepo.normalize(it) }.toSet()
+
+            // ══ 必须先清缓存 ══
+            //
+            // 实测 bug：4 秒内连续切换两次时，第二次读到的是上一次的旧快照，
+            // 算出「需关闭 0 个」，导致两个同名读屏（如解说的主服务+辅助服务）
+            // 同时留在开启状态。用户反馈：「现在是开启了两个解说服务，
+            // 这个是不正常的」。
+            SvcRepo.invalidateAll()
+
             val allReaders = SvcRepo.all(ctx)
-                .filter { it.enabled && AssistantBridge.isScreenReader(it.pkg) }
+                .filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }
                 .map { SvcRepo.normalize(it.comp) }
-                .filter { it != normTarget }
+                .filter { it != normTarget && it !in companions }
 
             val targetLabel = SvcRepo.labelOf(ctx, target)
             Diag.log(source, "switchReader target=$normTarget 需关闭 ${allReaders.size} 个其他读屏")
@@ -225,12 +239,25 @@ object Triggers {
             }
 
             // ② 再关其他读屏
+            //
+            // 重新读一次实时状态：open 成功后 SvcRepo 已被 ToggleRouter
+            // invalidate，但为保险起见这里再显式刷一次，并按最新状态重算
+            // 要关的列表 —— 避免「算的时候还没开、关的时候已经变了」。
+            SvcRepo.invalidateAll()
+            val readersNow = SvcRepo.all(ctx)
+                .filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }
+                .map { SvcRepo.normalize(it.comp) }
+                .filter { it != normTarget && it !in companions }
+
             var closed = 0
-            for (other in allReaders) {
+            for (other in readersNow) {
                 val r = ToggleRouter.toggle(ctx, other, false)
                 AppSettings.bumpToggleStat(ctx, r)
                 if (r.ok) closed++
                 Diag.log(source, "switchReader close $other ${r.logLine()}")
+            }
+            if (readersNow.size != allReaders.size) {
+                Diag.log(source, "switchReader 重算：初算 ${allReaders.size} 个，实际 ${readersNow.size} 个")
             }
             Diag.log(source, "switchReader done：$targetLabel 已开启，关闭 $closed 个")
         }.start()
@@ -257,6 +284,9 @@ object Triggers {
             return
         }
         Thread {
+            // 强制读实时状态（缓存会导致轮询判定错乱）
+            SvcRepo.invalidateAll()
+
             // 当前开着的是哪个
             val enabledSet = SvcRepo.all(ctx)
                 .filter { it.enabled }
@@ -297,9 +327,13 @@ object Triggers {
             }
 
             // 也关掉列表外的读屏（保证同时只有一个读屏）
-            for (other in SvcRepo.all(ctx).filter { it.enabled && AssistantBridge.isScreenReader(it.pkg) }) {
+            // 但附加服务要保留 —— 它们必须和主读屏同时运行
+            val companions = AppSettings.companionList(ctx)
+                .map { SvcRepo.normalize(it) }.toSet()
+            SvcRepo.invalidateAll()
+            for (other in SvcRepo.all(ctx).filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }) {
                 val norm = SvcRepo.normalize(other.comp)
-                if (norm == next || norm in list) continue
+                if (norm == next || norm in list || norm in companions) continue
                 val r = ToggleRouter.toggle(ctx, norm, false)
                 AppSettings.bumpToggleStat(ctx, r)
                 Diag.log(source, "rotate close 列表外 $norm ok=${r.ok}")

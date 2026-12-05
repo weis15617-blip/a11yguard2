@@ -552,7 +552,7 @@ object AppSettings {
     //   voice_keywords = 语音命令（说「解说」→ 切换解说）
     //   voice_kw_map   = 唤醒词（说「小护」→ 切换解说）
     //
-    // 唤醒词由 sherpa-onnx KWS 检测，检测到就直接执行映射的服务。
+    // 关键词映射（语音模块已删除，此处保留数据结构供备份兼容）。
     //
     // 存储格式（每行一条）：
     //   小护|com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService
@@ -1426,7 +1426,39 @@ object AppSettings {
      * 用途：把用不到的辅助服务（如 GKD 伴生、AI 写作）从主列表移走，
      * 但保留在「已隐藏」折叠区里，展开后仍可开关。
      */
-    fun hiddenSvcList(ctx: Context): List<String> {
+    
+    /**
+     * 默认隐藏的服务（首次安装/升级时写入一次）。
+     *
+     * 来源：用户在 v4.4.0 之前手动隐藏的 8 个非读屏服务。
+     * 这些都是辅助/工具类，不是盲人日常用的读屏，默认收起来更清爽。
+     *
+     * 用户原话：
+     *   「你就按照我刚才隐藏的那几个把它隐藏就最好」
+     */
+    private val DEFAULT_HIDDEN_SVCS: List<String> = listOf(
+        "com.aaa.xzhd.xzreader.voiceback/com.prudence.reader.TouchBackService",
+        "com.android.tback/com.google.android.marvin.talkback.TalkBackService",
+        "com.aaa.xzhd.xzreader.voiceback/com.google.android.marvin.talkback.TalkBackService",
+        "com.google.android.marvin.talkback/com.google.android.accessibility.accessibilitymenu.AccessibilityMenuService",
+        "com.lmdbk.tool/com.lmdbk.tool.MyAccessibilityService",
+        "com.google.android.accessibility.switchaccess/com.android.switchaccess.SwitchAccessService",
+        "com.google.android.marvin.talkback/com.google.android.accessibility.selecttospeak.SelectToSpeakService",
+        "com.nvgt.bridge/com.nvgt.bridge.NvgtBridgeService"
+    )
+
+    /** 首次运行时写入默认隐藏列表（只写一次，之后尊重用户修改）。 */
+    fun ensureDefaultHidden(ctx: Context) {
+        val sp = p(ctx)
+        if (sp.getBoolean("hidden_svcs_seeded", false)) return
+        sp.edit()
+            .putString("hidden_svcs", DEFAULT_HIDDEN_SVCS.joinToString("\n"))
+            .putBoolean("hidden_svcs_seeded", true)
+            .apply()
+        Diag.log("hidden", "首次写入默认隐藏 ${DEFAULT_HIDDEN_SVCS.size} 个服务")
+    }
+
+fun hiddenSvcList(ctx: Context): List<String> {
         val raw = p(ctx).getString("hidden_svcs", "") ?: ""
         return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
     }
@@ -1488,6 +1520,41 @@ object AppSettings {
     fun setRotateLast(ctx: Context, comp: String) {
         p(ctx).edit().putString("rotate_last", comp).apply()
     }
+
+    // ---------- 附加服务（companion services）----------
+
+    /**
+     * 附加服务列表：切换读屏时**不关闭**这些服务。
+     *
+     * 用户原话：
+     *   「有很多的读屏软件呢，它是要开启附加服务才能朗读更多的功能。
+     *     比如说天坦和心智无障碍手机助手，它们的辅助服务和主服务
+     *     都是可以同步运行的，所以说你增加一个这个辅助服务的开关。」
+     *
+     * 背景：
+     *   天坦读屏 + 天坦辅助服务 必须同时运行，辅助服务负责额外朗读。
+     *   心智无障碍手机助手 + 心智低视力助手 同理。
+     *   但 switchReader / rotateReader 会关掉「所有其他读屏」，
+     *   把这些辅助服务也一起关掉，导致功能残缺。
+     *
+     * 行为：
+     *   · 附加服务不参与互斥（不会被关）
+     *   · 也不主动开启（由用户自己控制）
+     */
+    fun companionList(ctx: Context): List<String> {
+        val raw = p(ctx).getString("companion_svcs", "") ?: ""
+        return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    fun setCompanionList(ctx: Context, list: List<String>) {
+        p(ctx).edit()
+            .putString("companion_svcs", list.joinToString("\n"))
+            .apply()
+        Diag.log("companion", "list=${list.size}：${list.joinToString(",")}")
+    }
+
+    fun isCompanion(ctx: Context, comp: String): Boolean =
+        companionList(ctx).any { SvcRepo.normalize(it) == SvcRepo.normalize(comp) }
 
     /** 累加某个统计项（内部用，键名集中在这里，避免各处手写字符串） */
     fun bump(ctx: Context, key: String) {

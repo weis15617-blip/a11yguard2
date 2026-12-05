@@ -112,6 +112,9 @@ class GuardService : Service() {
         BackTapRuntime.acquire(this, BackTapRuntime.OWNER_FGS)
 
         // 屏幕状态监听：锁屏时停止语音识别（省电）
+        // 首次升级：写入默认隐藏列表（只一次）
+        runCatching { AppSettings.ensureDefaultHidden(this) }
+
         runCatching { ScreenStateWatcher.start(this) }
 
     }
@@ -461,13 +464,31 @@ class GuardService : Service() {
             )
         }.getOrNull().orEmpty()
 
-        if (rawNow.contains(SvcRepo.normalize(comp))) {
+        if (SvcRepo.isInSettings(rawNow, comp)) {
             Diag.log("fgs", "跳过修复 $comp（settings 里已存在，等服务自己绑定）")
             return false
         }
 
+        // ══ 写入冷却：同一服务 10 分钟内最多写一次 ══
+        //
+        // 为什么需要：ColorOS 的 FraudBehaviorDetectManager 会在我们写入后
+        // 立即改动设置制造竞态（实测 11:19:15 判定已存在、21 秒后判定缺失）。
+        // 冷却期内的重复写入除了弹框没有任何效果，必须挡掉。
+        val lastWrite = lastSettingsWriteAt[comp] ?: 0L
+        val cooldownMs = 10 * 60 * 1000L
+        if (now - lastWrite < cooldownMs) {
+            Diag.log(
+                "fgs",
+                "冷却中，跳过写 settings $comp（距上次 ${
+                    (now - lastWrite) / 1000
+                } 秒，冷却 ${cooldownMs / 1000} 秒）"
+            )
+            return false
+        }
+
         lastTryAt[comp] = now
-        Diag.log("fgs", "修复 $comp（settings 里确实缺失）")
+        lastSettingsWriteAt[comp] = now
+        Diag.log("fgs", "修复 $comp（settings 里确实缺失，写入 settings）")
 
         // 修复前先记下"是否本来就不可用"。
         //
@@ -569,6 +590,9 @@ class GuardService : Service() {
     private val consecutiveFails = HashMap<String, Int>()
     private val lastTryAt = HashMap<String, Long>()
 
+    /** 上次写入 settings 的时刻（用于冷却，防止 ColorOS 竞态下的重复写）。 */
+    private val lastSettingsWriteAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     private companion object {
         /** 同一目标两次修复的最小间隔 */
         const val REPAIR_THROTTLE_MS = 2_000L
@@ -595,9 +619,24 @@ class GuardService : Service() {
      * 不能为了等绑定回调而阻塞。真正的「启动竞态」由 restoreOne 前的
      * 一次短等待处理（见 isBound 的宽限逻辑），避免开机时刷一串假失败。
      */
+    /**
+     * 是否需要修复这个服务。
+     *
+     * ══ 关键改动（v4.9.2）══
+     *
+     * 原来：设置里没有 → 需要修；有但没绑定 → 也需要修。
+     *
+     * 问题：ColorOS 上「有但没绑定」是**正常的中间态**（系统正在绑定）。
+     * 这时候去重写 settings 会：
+     *   ① 触发系统弹「检测到无障碍权限」
+     *   ② 触发 FraudBehaviorDetectManager 干预，把设置改回中间态
+     *   ③ 下一轮又判「需要修」→ 死循环，每 6 分钟弹一次
+     *
+     * 现在：**只有设置里真的没有**才需要修。
+     * 设置里有、只是还没绑定 → 什么都不做，等系统自己绑完。
+     */
     private fun needsRepair(comp: String): Boolean {
-        if (!SvcRepo.isEnabled(this, comp)) return true
-        return !isBoundFast(comp)
+        return !SvcRepo.isEnabled(this, comp)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

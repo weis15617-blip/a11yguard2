@@ -176,6 +176,126 @@ object AssistantBridge {
     fun isScreenReader(pkg: String): Boolean =
         SCREEN_READERS.any { pkg == it || pkg.startsWith(it + ".") }
 
+    /**
+     * 服务类名黑名单：这些即使包在白名单里，也**不是读屏**。
+     *
+     * 实测来源（本机 44 个服务逐个核对）：
+     *   无障碍菜单 / 随选朗读 / 开关控制 / 声音放大 / 声音检测 / 语音访问
+     *   —— 这些是 Google 的可访问性工具，不是读屏。
+     */
+    private val NON_READER_CLASSES: List<String> = listOf(
+        "accessibilitymenu",          // AccessibilityMenuService
+        "selecttospeak",              // SelectToSpeakService
+        "switchaccess",               // SwitchAccessService
+        "soundamplifier",             // SoundAmplifierService
+        "sounddetector",              // SoundDetectorService
+        "voiceaccess",                // VoiceAccessService
+        "simulateclick",              // 模拟点击类（文件管理/搜索）
+        "screenmirroring",            // 投屏
+        "autofill",                   // 自动填充
+        "ShortcutService"             // 快捷方式辅助
+    )
+
+    /**
+     * 按**组件**判断是不是读屏（不是按包名）。
+     *
+     * 为什么必须按组件：
+     *   同一个包里常混着读屏和辅助服务。实测：
+     *     com.google.android.marvin.talkback
+     *       → TalkBackService（读屏）+ AccessibilityMenuService（菜单，非读屏）
+     *     com.android.tback（天坦）
+     *       → SoundBackService（读屏）+ TalkBackService（辅助，非读屏）
+     *   按包名判断会把辅助服务也算进「读屏软件」分组。
+     *
+     * 判定顺序：
+     *   ① 类名命中黑名单 → 不是读屏（最高优先）
+     *   ② 包名在白名单 + 类名不含黑名单 → 是读屏
+     *   ③ 类名含典型读屏词（TalkBack/SoundBack/Reader/VoiceBack）→ 是读屏
+     */
+    /**
+     * **精确的读屏组件白名单**。
+     *
+     * 为什么不用包名：一个包里常混着读屏和辅助服务，实测：
+     *   com.google.android.marvin.talkback
+     *     ✓ talkback.TalkBackService           真读屏
+     *     ✗ accessibilitymenu.*                无障碍菜单
+     *     ✗ selecttospeak.*                    随选朗读
+     *   com.android.tback（天坦）
+     *     ✓ net.tatans.soundback.SoundBackService  真读屏
+     *     ✗ marvin.talkback.TalkBackService        辅助服务
+     *   com.aaa.xzhd.xzreader.voiceback（心智）
+     *     ✓ prudence.reader.TalkBackService    真读屏
+     *     ✗ prudence.reader.TouchBackService   低视力助手（辅助）
+     *
+     * 用户反馈：「NVGT Bridge 这个不是读屏软件，不知道怎么混进来的」
+     *   NVGT Bridge / 落寞工具箱 本身就是工具，不是读屏。
+     *
+     * 格式：pkg/完整类名。新增读屏只需在这里加一行。
+     */
+    private val READER_COMPS: List<String> = listOf(
+        // ══ 国内主流读屏 ══
+        "com.android.tback/net.tatans.soundback.SoundBackService",          // 天坦读屏
+        "com.nirenr.talkman/com.nirenr.talkman.TalkManAccessibilityService", // 解说
+        "com.bjbyjd.readnav/com.bjbyjd.readnav.BYReadService",               // 保益悦听
+        "com.bjby.readnav/com.bjby.readnav.BYReadService",                   // 保益（旧）
+        "com.dianming.reader/com.dianming.reader.DMReaderService",           // 点明
+        "com.dianming.android/com.dianming.android.DMReaderService",         // 点明（旧）
+        "com.zd.readnav/com.zd.readnav.ZDReaderService",                     // 争渡
+        "com.zhengdu.reader/com.zhengdu.reader.ZDReaderService",             // 争渡（旧）
+        "com.hssoft.reader/com.hssoft.reader.HSReaderService",               // 慧视
+        "com.sunshine.reader/com.sunshine.reader.SunshineService",           // 阳光
+        "com.aaa.xzhd.xzreader.voiceback/com.prudence.reader.TalkBackService", // 心智无障碍手机助手
+        "com.raylostudio.talk/com.raylostudio.talk.RayloService",            // Raylo
+        // ══ 开源 / 国际 ══
+        "com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService", // TalkBack
+        "io.github.aaron_gh.sandfly/com.google.android.marvin.talkback.TalkBackService",         // 沙蝇
+        "fyi.quin.backtalk/com.google.android.marvin.talkback.TalkBackService",                  // 回话
+        "eu.appsuite.talkforward/com.google.android.marvin.talkback.TalkBackService"             // TalkForward
+    )
+
+    /**
+     * 按**组件全名**判断是不是读屏。
+     *
+     * 逻辑：
+     *   ① 精确命中 READER_COMPS → 是读屏
+     *   ② 否则：包名在白名单 + 类名含典型读屏词 → 是读屏（兜底，覆盖白名单里
+     *      尚未枚举的第三方读屏新版本）
+     *   ③ 其余一律不是读屏
+     *
+     * 注意：NVGT Bridge / 落寞工具箱 / 开关控制 / 无障碍菜单 / 随选朗读
+     *      都不在列表里，所以不会被算作读屏。
+     */
+    fun isScreenReaderComp(comp: String): Boolean {
+        val norm = SvcRepo.normalize(comp)
+        val pkg = norm.substringBefore('/')
+        val cls = norm.substringAfter('/', "").lowercase()
+
+        // ① 精确命中
+        if (READER_COMPS.any { SvcRepo.normalize(it) == norm }) return true
+
+        // ② 兜底：包名在白名单 + 类名像读屏（且不是已知的辅助类）
+        val nonReader = listOf(
+            "accessibilitymenu", "selecttospeak", "switchaccess",
+            "soundamplifier", "sounddetector", "voiceaccess",
+            "simulateclick", "screenmirroring", "autofill", "shortcutservice"
+        )
+        if (nonReader.any { cls.contains(it) }) return false
+
+        // 明确的工具/桥接包：即使类名含 reader 也不算读屏
+        val toolPkgs = setOf(
+            "com.nvgt.bridge",       // NVGT 桥接
+            "com.lmdbk.tool"         // 落寞工具箱
+        )
+        if (pkg in toolPkgs) return false
+
+        if (isScreenReader(pkg)) {
+            val strong = listOf("talkback", "soundback", "touchback", "voiceback", "reader")
+            return strong.any { cls.contains(it) }
+        }
+
+        return false
+    }
+
         val KNOWN_ASSISTANT_PKGS: List<String> = listOf(
         // ══ 国内读屏软件（用户要求默认加上）══
         "com.android.tback",                    // 天坦读屏

@@ -2012,7 +2012,7 @@ object SelfHeal {
         }.getOrNull().orEmpty()
 
         val urgent = want.filter { comp ->
-            !rawSetting.contains(SvcRepo.normalize(comp))
+            !SvcRepo.isInSettings(rawSetting, comp)
         }
         val normal = want - urgent.toSet()
 

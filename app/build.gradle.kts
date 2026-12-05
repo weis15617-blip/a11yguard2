@@ -7,6 +7,15 @@ android {
     namespace = "com.merin.a11yguard2"
     compileSdk = 36
 
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file("a11yguard2-release.jks")
+            storePassword = "a11yguard2"
+            keyAlias = "a11yguard2"
+            keyPassword = "a11yguard2"
+        }
+    }
+
     defaultConfig {
         // 只保留中文和英文资源，砍掉其他语言（省 0.5-1 MB）
         // 本应用只面向中文用户，其他语言资源纯属浪费。
@@ -21,8 +30,8 @@ android {
         minSdk = 26
         targetSdk = 34
         // 3.0.0：新增语音控制（系统辅助应用+自定义关键词）；修重命名不刷新；震动改预定义效果
-        versionCode = 40500
-        versionName = "4.5.0"
+        versionCode = 50000
+        versionName = "5.0.0"
 
         // ── 内置更新源（编译期注入）──
         //
@@ -63,7 +72,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
@@ -107,9 +116,6 @@ android {
 }
 
 dependencies {
-    // sherpa-onnx（含 onnxruntime，内置 KWS/ASR/TTS）
-    implementation(files("libs/sherpa-onnx.aar"))
-
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 
