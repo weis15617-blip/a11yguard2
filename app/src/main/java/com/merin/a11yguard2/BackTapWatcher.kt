@@ -101,7 +101,7 @@ class BackTapWatcher(
 
         val params = BackTapLogic.paramsForSensitivity(sp.backTapSensitivity(ctx))
         // 三击目标非空 → 启用双模式（敲 2 下先等一拍，看是否要敲第 3 下）
-        detector.configure(params, sp.backTapCount(ctx), sp.backTapDualMode(ctx))
+        detector.configure(params, sp.backTapMaxTaps(ctx), sp.backTapDualMode(ctx))
         vibMs = sp.sensorVibMs(ctx)
         val allow = sp.backTapScreenOff(ctx)
         val changed = allow != allowScreenOff
@@ -110,7 +110,7 @@ class BackTapWatcher(
         Diag.log(
             "backtap",
             "reload lv=${sp.backTapSensitivity(ctx)} noise=%.3f win=%d need=%d off=%s"
-                .format(params.minNoise, params.peakWindow, sp.backTapCount(ctx), allow)
+                .format(params.minNoise, params.peakWindow, sp.backTapMaxTaps(ctx), allow)
         )
     }
 

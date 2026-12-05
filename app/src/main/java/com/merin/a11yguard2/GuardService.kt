@@ -114,24 +114,6 @@ class GuardService : Service() {
         // 屏幕状态监听：锁屏时停止语音识别（省电）
         runCatching { ScreenStateWatcher.start(this) }
 
-        // ══ 持续聆听：应用启动后自动开 Vosk ══
-        //
-        // 延迟 3 秒：等无障碍服务、悬浮窗、ANR 修复都就绪，
-        // 避免和它们抢 CPU（Vosk 加载模型要 1-2 秒）。
-        // 首次启动自动配一个可用关键词
-        runCatching { SherpaKws.ensureDefaultKeyword(this) }
-
-        if (AppSettings.voiceAlwaysListen(this) && VoiceEngine.ready(this)) {
-            Diag.log("voice", "持续聆听已开启 → 3 秒后自动启动（引擎=${VoiceEngine.current(this)}）")
-            handler.postDelayed({
-                Thread {
-                    runCatching {
-                        val ok = VoiceEngine.start(this)
-                        Diag.log("voice", "持续聆听启动: $ok")
-                    }
-                }.start()
-            }, 3000L)
-        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -325,6 +307,20 @@ class GuardService : Service() {
         }.start()
     }
 
+    /**
+     * 开机宽限期：进程启动后 90 秒内。
+     *
+     * 为什么需要：开机时 ColorOS 系统还没就绪，写 secure settings 会被拒，
+     * ToggleRouter 返回 verify=false。bootrepair 会在 0/5/15/40 秒各试一次，
+     * 四次全失败就记 4 次失败，用户看到「失败 9」以为守护坏了，其实只是开机。
+     *
+     * 90 秒后系统稳定，此时的失败才是真失败，正常计数。
+     */
+    private val processStartAt: Long = SystemClock.elapsedRealtime()
+
+    private fun isBootGracePeriod(): Boolean =
+        SystemClock.elapsedRealtime() - processStartAt < 90_000L
+
     /** 读系统开机 ID：同一次开机内不变，重启后会变 */
     private fun readBootId(): String = runCatching {
         java.io.File("/proc/sys/kernel/random/boot_id").readText().trim()
@@ -451,8 +447,27 @@ class GuardService : Service() {
                 return false
             }
         }
+        // ══ 修复前检查：settings 里已经有这个组件就不要重写 ══
+        //
+        // 踩过的坑：每次启动都无条件「修复」，而修复=写
+        // enabled_accessibility_services=ColorOS 弹「检测到无障碍权限」。
+        //
+        // 实际上 settings 里有这个字符串就够了，系统会自己绑定。
+        // 只有字符串真的不在（被彻底移除）时才需要写。
+        val rawNow = runCatching {
+            android.provider.Settings.Secure.getString(
+                contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull().orEmpty()
+
+        if (rawNow.contains(SvcRepo.normalize(comp))) {
+            Diag.log("fgs", "跳过修复 $comp（settings 里已存在，等服务自己绑定）")
+            return false
+        }
+
         lastTryAt[comp] = now
-        Diag.log("fgs", "修复 $comp")
+        Diag.log("fgs", "修复 $comp（settings 里确实缺失）")
 
         // 修复前先记下"是否本来就不可用"。
         //
@@ -464,7 +479,21 @@ class GuardService : Service() {
         val wasUnavailable = !SvcRepo.isEnabled(this, comp) || !isBound(comp)
 
         val res = ToggleRouter.toggle(this, comp, true)
-        AppSettings.bumpStat(this, res.ok)
+        // 开机竞态：系统刚起来时 toggle 常返回 verify=false，
+
+        // 但这不是「守护失败」。90 秒内的失败只记日志，不计数。
+
+        // 实测 12-05 06:51 开机后 4 轮 bootrepair 刷了 9 次假失败。
+
+        if (!res.ok && isBootGracePeriod()) {
+
+            Diag.log("fgs", "boot-grace skip stat: ${res.logLine()}")
+
+        } else {
+
+            AppSettings.bumpToggleStat(this, res)
+
+        }
         if (res.ok) {
             // 只有"真的不可用 → 修好后可用"才算拉活
             if (wasUnavailable) AppSettings.bumpRevive(this)

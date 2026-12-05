@@ -7,34 +7,23 @@ import android.content.IntentFilter
 import android.os.PowerManager
 
 /**
- * 屏幕状态监听 —— 锁屏时停止语音识别。
+ * 屏幕状态监听。
  *
  * ══════════════════════════════════════════════════════════════════
- * 为什么需要
+ * 历史
  * ══════════════════════════════════════════════════════════════════
  *
- * 持续聆听会一直占用麦克风。
- * 但人睡觉时（屏幕关闭 8 小时）完全用不上语音控制。
+ * v4.0.0 之前这里还负责「锁屏停语音识别、亮屏恢复」。
+ * 语音助手模块已整体移除，那段逻辑一并删除。
  *
- * 锁屏时停掉能省：
- *   · CPU：约 8h × 3% ≈ 14 分钟 CPU 时间
- *   · 电量：约 100-200 mAh
- *
- * ══════════════════════════════════════════════════════════════════
- * 实现
- * ══════════════════════════════════════════════════════════════════
- *
- *      ACTION_SCREEN_OFF → VoiceEngine.stop()
- *      ACTION_SCREEN_ON  → VoiceEngine.start()（如果持续聆听开着）
+ * 现在只剩两个职责：
+ *   · [isScreenOn]  —— 供手势判定「锁屏时是否响应」
+ *   · [start] / [stop] —— 广播注册（保留，给未来锁屏动作留钩子）
  */
 object ScreenStateWatcher {
 
     private var receiver: BroadcastReceiver? = null
     private var appCtx: Context? = null
-
-    /** 是否因锁屏而停止了识别（用于判断恢复时要不要重启）。 */
-    @Volatile
-    private var stoppedByLock = false
 
     /** 开始监听屏幕状态。 */
     fun start(ctx: Context) {
@@ -46,28 +35,13 @@ object ScreenStateWatcher {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
-                        Diag.log("screen", "屏幕关闭 → 停止语音识别")
-                        if (VoiceEngine.isListening()) {
-                            stoppedByLock = true
-                            runCatching { VoiceEngine.stop() }
-                            Diag.log("screen", "识别已停止（锁屏省电）")
-                        }
+                        Diag.log("screen", "屏幕关闭")
+                        Triggers.onScreenOff(c)
                     }
 
                     Intent.ACTION_SCREEN_ON -> {
                         Diag.log("screen", "屏幕亮起")
-                        if (stoppedByLock) {
-                            stoppedByLock = false
-                            if (AppSettings.voiceAlwaysListen(c)) {
-                                Diag.log("screen", "恢复持续聆听")
-                                Thread {
-                                    runCatching {
-                                        val ok = VoiceEngine.start(c)
-                                        Diag.log("screen", "识别已恢复: $ok")
-                                    }
-                                }.start()
-                            }
-                        }
+                        Triggers.onScreenOn(c)
                     }
                 }
             }

@@ -186,6 +186,23 @@ object BackTapLogic {
 
     /** 兼容旧命名：整串上限。原版双击上限 500ms。 */
     const val MAX_COMBO_SPAN_MS = 500L
+    /**
+     * 按敲击次数算组合时间窗（毫秒）。
+     *
+     * 为什么不能固定 500ms：
+     *   每次敲击最小间隔 MIN_TAP_GAP_NS = 100ms，敲 10 次至少要 900ms。
+     *   固定 500ms 时，4 次以上根本凑不满，永远触发不了。
+     *
+     * 公式：首次 500ms 基数 + 每次追加 220ms（100ms 最小间隔 + 120ms 余量）
+     *   2 次 → 720ms（略宽于原来的 500，不影响双击手感）
+     *   3 次 → 940ms
+     *   10 次 → 2480ms
+     */
+    fun comboSpanMs(needTaps: Int): Long {
+        val n = needTaps.coerceIn(2, 10)
+        return 500L + (n - 2).coerceAtLeast(0) * 220L
+    }
+
 
     // ══════════ 灵敏度 ══════════
 

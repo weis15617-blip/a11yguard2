@@ -239,38 +239,6 @@ class TapAgentService : AccessibilityService() {
     private var lastAppPkg: String = ""
 
     /** 是否因应用屏蔽而暂停了识别。 */
-    @Volatile
-    private var pausedByAppBlock = false
-
-    /**
-     * 根据当前前台应用，决定是否要停/启识别。
-     *
-     * 规则：
-     *   · 当前应用在屏蔽列表里 → 停止识别
-     *   · 不在屏蔽列表里 → 恢复识别（如果持续聆听开着）
-     */
-    private fun evaluateMicGate(pkg: String) {
-        if (pkg.isEmpty()) return
-        if (!AppSettings.voiceAlwaysListen(this)) return
-
-        val blocked = AppSettings.isVoiceBlocked(this, pkg)
-        val listening = VoiceEngine.isListening()
-
-        when {
-            blocked && listening -> {
-                Diag.log("voicegate", "$pkg 在屏蔽列表 → 停止识别")
-                runCatching { VoiceEngine.stop() }
-                pausedByAppBlock = true
-            }
-            !blocked && !listening && pausedByAppBlock -> {
-                Diag.log("voicegate", "$pkg 不在屏蔽列表 → 恢复识别")
-                pausedByAppBlock = false
-                runCatching { VoiceEngine.start(this) }
-            }
-        }
-    }
-
-        @Volatile
     private var lastAssistantEventAt = 0L
 
     /** 助手事件的有效期：8 秒内没新事件就停轮询。 */
@@ -1123,7 +1091,6 @@ class TapAgentService : AccessibilityService() {
         // 避免每个事件都做字符串匹配。
         if (evtType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             lastAppPkg = evtPkg
-            eventHandler?.post { evaluateMicGate(evtPkg) }
         }
 
         // ── 弹窗自动确认（事件驱动，最可靠）──
@@ -1213,7 +1180,7 @@ class TapAgentService : AccessibilityService() {
     }
 
     /** 读所有窗口的文字（后台线程专用）。 */
-    private fun readAllWindowsText(): String {
+    fun readAllWindowsText(): String {
         val sb = StringBuilder()
         runCatching {
             val r = rootInActiveWindow
@@ -1277,6 +1244,623 @@ class TapAgentService : AccessibilityService() {
 }
 
 class GuardA11yService : AccessibilityService() {
+    // ══════════════════════════════════════════════════════════════
+    // 语音动作支持（由 VoiceActions 调用）
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 找符合指定 focus 类型的节点（输入焦点 / 无障碍焦点）。
+     */
+    fun findFocusNode(focusType: Int): android.view.accessibility.AccessibilityNodeInfo? {
+        val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+        runCatching { rootInActiveWindow }?.getOrNull()?.let { roots.add(it) }
+        runCatching {
+            windows?.forEach { w ->
+                runCatching { w.root }.getOrNull()?.let { roots.add(it) }
+            }
+        }
+
+        for (root in roots) {
+            val found = runCatching {
+                bfsFind(root) { n -> n.isFocused && n.isEditable }
+            }.getOrNull()
+            if (found != null) return found
+
+            val anyFocus = runCatching { root.findFocus(focusType) }.getOrNull()
+            if (anyFocus != null) return anyFocus
+        }
+        return null
+    }
+
+    /** 找第一个可勾选节点（复选框/开关）。 */
+    fun findFirstCheckable(): android.view.accessibility.AccessibilityNodeInfo? {
+        val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+        runCatching { rootInActiveWindow }?.getOrNull()?.let { roots.add(it) }
+        runCatching {
+            windows?.forEach { w ->
+                runCatching { w.root }.getOrNull()?.let { roots.add(it) }
+            }
+        }
+        for (root in roots) {
+            val found = runCatching {
+                bfsFind(root) { n -> n.isCheckable && n.isVisibleToUser }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
+    }
+
+    /** 找第一个可编辑节点（输入框）。 */
+    fun findFirstEditable(): android.view.accessibility.AccessibilityNodeInfo? {
+        val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+        runCatching { rootInActiveWindow }?.getOrNull()?.let { roots.add(it) }
+        runCatching {
+            windows?.forEach { w ->
+                runCatching { w.root }.getOrNull()?.let { roots.add(it) }
+            }
+        }
+        for (root in roots) {
+            val found = runCatching {
+                bfsFind(root) { n -> n.isEditable && n.isVisibleToUser }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
+    }
+
+    /**
+     * 滚动收集全屏文字 —— 抓长内容（小说、聊天记录）。
+     *
+     * 逐屏滚动收集，用 LinkedHashSet 去重，直到：
+     *   · 滚动失败（到底了），或
+     *   · 连续 2 屏没有新内容，或
+     *   · 达到 maxChars / maxScreens 上限
+     *
+     * @param maxChars  最多收集多少字（防爆内存）
+     * @param maxScreens 最多滚几屏
+     */
+    fun scrollCollectText(
+        maxChars: Int = 20000,
+        maxScreens: Int = 30,
+    ): Pair<String, Int> {
+        val seen = LinkedHashSet<String>()
+        val sb = StringBuilder()
+        var screens = 0
+        var noNewCount = 0
+
+        while (screens < maxScreens) {
+            // 收集当前屏
+            val page = runCatching { readScreenTextClean() }.getOrNull().orEmpty()
+            if (page.isNotBlank()) {
+                val before = sb.length
+                // 按段落切分去重，避免重复拼接
+                page.split(' ').forEach { piece ->
+                    val p = piece.trim()
+                    if (p.isNotEmpty() && seen.add(p)) {
+                        sb.append(p).append(' ')
+                    }
+                }
+                if (sb.length == before) noNewCount++ else noNewCount = 0
+            }
+
+            if (sb.length >= maxChars) {
+                Diag.log("vaction", "滚动收集：达到字数上限 $maxChars")
+                break
+            }
+            if (noNewCount >= 2) {
+                Diag.log("vaction", "滚动收集：连续 2 屏无新内容，停止")
+                break
+            }
+
+            // 向下滚
+            val scrolled = scrollForward()
+            screens++
+            if (!scrolled) {
+                Diag.log("vaction", "滚动收集：滚不动了，共 $screens 屏")
+                break
+            }
+            android.os.SystemClock.sleep(350)
+        }
+
+        Diag.log("vaction", "滚动收集完成：$screens 屏，${sb.length} 字")
+        return sb.toString().trim() to screens
+    }
+
+        /**
+     * 智能取可复制文本 —— 像读屏软件那样"哪里都能复制"。
+     *
+     * ══════════════════════════════════════════════════════════════
+     * 为什么需要
+     * ══════════════════════════════════════════════════════════════
+     *
+     * ACTION_COPY 需要 App 配合，QQ/微信/抖音会返回 true 但不动剪贴板。
+     * 读屏软件（TalkBack/TalkMan）不受这个限制，因为它们**自己收集
+     * 节点树里的文字**再写剪贴板，根本不依赖 App。
+     *
+     * 这里复现同样的思路，按优先级找最该复制的东西。
+     *
+     * @param want 期望的取文模式
+     *   "auto"    自动（优先选中文字 > 输入框 > 焦点 > 全屏）
+     *   "focus"   只要焦点元素
+     *   "screen"  整个屏幕
+     * @return 取到的文本 + 来源说明
+     */
+    fun smartCopyText(want: String = "auto"): Pair<String, String> {
+        // ── ① 输入框有内容（用户说"复制"最常见就是复制输入框）──
+        if (want == "auto" || want == "focus") {
+            val edit = findFocusNode(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: findFirstEditable()
+            if (edit != null) {
+                val txt = runCatching { nodeText(edit) }.getOrNull().orEmpty()
+                if (txt.isNotBlank()) {
+                    // 有选区就只复制选中部分
+                    val s = runCatching { edit.textSelectionStart }.getOrDefault(-1)
+                    val e = runCatching { edit.textSelectionEnd }.getOrDefault(-1)
+                    if (s >= 0 && e > s && e <= txt.length) {
+                        return txt.substring(s, e) to "选中部分"
+                    }
+                    return txt to "输入框"
+                }
+            }
+        }
+
+        // ── ② 焦点元素的文字（读屏标准行为）──
+        if (want == "auto" || want == "focus") {
+            val f = findFocusNode(
+                android.view.accessibility.AccessibilityNodeInfo.FOCUS_ACCESSIBILITY
+            )
+            if (f != null) {
+                val txt = runCatching { nodeText(f) }.getOrNull().orEmpty()
+                // 过滤掉太短的噪音（状态栏时间、菜单项等）
+                if (txt.isNotBlank() && txt.length >= 2) return txt to "焦点元素"
+            }
+        }
+
+        // ── ③ isSelected 的节点 ──
+        if (want == "auto") {
+            val sel = runCatching { selectedText() }.getOrNull().orEmpty()
+            if (sel.isNotBlank()) return sel to "选中文字"
+        }
+
+        // ── ④ 整屏兜底（过滤掉状态栏/桌面图标等噪音）──
+        if (want == "auto" || want == "screen") {
+            val all = readScreenTextClean()
+            if (all.isNotBlank()) return all to "整屏文本"
+        }
+
+        return "" to "没取到"
+    }
+
+    /**
+     * 取节点自己的文字（不含子节点）。
+     *
+     * 有些输入框 text=null 但子节点有字（QQ 就是这样）。
+     */
+    private fun nodeText(n: android.view.accessibility.AccessibilityNodeInfo): String {
+        val own = runCatching { n.text?.toString().orEmpty() }.getOrDefault("")
+        if (own.isNotBlank()) return own
+
+        // 退化：读子节点
+        val sb = StringBuilder()
+        runCatching {
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.text?.toString()?.let { if (it.isNotBlank()) sb.append(it) }
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * 取当前选中的文字。
+     *
+     * 输入框里有选区 → 取选中部分。
+     * 普通文本节点 → 取它整段（读屏通常整段复制）。
+     */
+    private fun selectedText(): String {
+        val edit = findFocusNode(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+        if (edit != null) {
+            val s = runCatching { edit.textSelectionStart }.getOrDefault(-1)
+            val e = runCatching { edit.textSelectionEnd }.getOrDefault(-1)
+            if (s >= 0 && e > s) {
+                val full = nodeText(edit)
+                if (full.isNotEmpty() && e <= full.length) {
+                    return full.substring(s, e)
+                }
+            }
+        }
+
+        // 找 isSelected 的节点
+        val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+        runCatching { rootInActiveWindow }?.getOrNull()?.let { roots.add(it) }
+        for (root in roots) {
+            val found = runCatching {
+                bfsFind(root) { n -> n.isSelected && nodeHasText(n) }
+            }.getOrNull()
+            if (found != null) {
+                val txt = nodeText(found)
+                if (txt.isNotBlank()) return txt
+            }
+        }
+        return ""
+    }
+
+    /** 节点是否有自己的文字（不递归）。 */
+    private fun nodeHasText(n: android.view.accessibility.AccessibilityNodeInfo): Boolean {
+        val own = runCatching { n.text?.toString().orEmpty() }.getOrDefault("")
+        if (own.isNotBlank()) return true
+        return runCatching {
+            (0 until n.childCount).any {
+                n.getChild(it)?.text?.toString()?.isNotBlank() == true
+            }
+        }.getOrDefault(false)
+    }
+
+        /**
+     * 读当前焦点元素的文字。
+     */
+    fun readFocusedText(): String {
+        val node = findFocusNode(
+            android.view.accessibility.AccessibilityNodeInfo.FOCUS_ACCESSIBILITY
+        ) ?: findFocusNode(
+            android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT
+        ) ?: return ""
+
+        val sb = StringBuilder()
+        runCatching {
+            node.text?.toString()?.takeIf { it.isNotBlank() }?.let { sb.append(it) }
+            node.contentDescription?.toString()?.takeIf {
+                it.isNotBlank() && !sb.contains(it)
+            }?.let { if (sb.isNotEmpty()) sb.append('，'); sb.append(it) }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * 读通知栏的文字。
+     *
+     * 通知在 com.android.systemui 的窗口里，遍历它的节点取标题和内容。
+     */
+    fun readNotificationsText(): String {
+        val sb = StringBuilder()
+        runCatching {
+            windows?.forEach { w ->
+                val pkg = w.root?.packageName?.toString().orEmpty()
+                if (pkg == "com.android.systemui") {
+                    runCatching {
+                        val txt = AssistantBridge.collectText(w.root, maxDepth = 8)
+                        if (txt.isNotEmpty()) sb.append(txt).append(' ')
+                    }
+                }
+            }
+        }
+        return sb.toString().trim()
+    }
+
+
+    /**
+     * 读整屏文字，但过滤掉 UI 噪音。
+     *
+     * 踩过的坑：整屏复制出 725 字，内容开头是
+     *   "时钟 海飞助手 Gemini Sheve…"
+     * 全是桌面图标名、状态栏时间、电量、网速。
+     *
+     * 过滤规则：
+     *   · 纯数字/时间（19:06、71%、23KB/s）
+     *   · 状态栏关键词（电池/信号/网速/VPN/闹钟/蓝牙/WiFi）
+     *   · 导航栏关键词（返回/主页/最近任务）
+     *   · 单个字符
+     */
+    fun readScreenTextClean(): String {
+        val raw = runCatching { readAllWindowsText() }.getOrNull().orEmpty()
+        if (raw.isBlank()) return ""
+
+        val noise = setOf(
+            "电池", "电量", "信号", "网速", "流量", "VPN", "闹钟", "蓝牙", "WIFI", "WiFi",
+            "返回", "主页", "最近", "任务", "状态栏", "通知栏", "导航",
+            "充电", "省电", "满格", "无服务", "飞行模式", "静音", "振动", "振铃",
+        )
+
+        return raw.split(' ')
+            .map { it.trim() }
+            .filter { w ->
+                if (w.length <= 1) return@filter false
+                // 纯数字 / 时间 / 百分比 / 速率
+                if (w.matches(Regex("^[\\d:./%\\-]+$"))) return@filter false
+                if (w.matches(Regex("^[\\d.]+\\s*(KB|MB|GB|kb|mb|gb)/s?$"))) return@filter false
+                if (w.matches(Regex("^\\d{1,2}:\\d{2}$"))) return@filter false
+                // 噪音关键词
+                if (w in noise) return@filter false
+                true
+            }
+            .joinToString(" ")
+    }
+
+    /**
+     * 读取当前屏幕所有窗口的文字（拼接）。
+     *
+     * 注意：TapAgentService 里有一份同名实现，但那是另一个类，
+     * 这里需要自己的（语音「念一下」走这个方法）。
+     */
+    fun readAllWindowsText(): String {
+        val sb = StringBuilder()
+        runCatching {
+            val r = rootInActiveWindow
+            if (r != null) {
+                try {
+                    val s = AssistantBridge.collectText(r, maxDepth = 10)
+                    if (s.isNotEmpty()) sb.append(s).append(' ')
+                } finally {
+                    runCatching { r.recycle() }
+                }
+            }
+        }
+        runCatching {
+            windows?.forEach { w ->
+                val r = runCatching { w.root }.getOrNull()
+                if (r != null) {
+                    try {
+                        val s = AssistantBridge.collectText(r, maxDepth = 10)
+                        if (s.isNotEmpty() && !sb.contains(s)) sb.append(s).append(' ')
+                    } finally {
+                        runCatching { r.recycle() }
+                    }
+                }
+            }
+        }
+        return sb.toString().trim()
+    }
+
+
+    /**
+     * 向下滚动。
+     *
+     * 优先用 performAction(ACTION_SCROLL_FORWARD)，
+     * 失败则用 dispatchGesture 模拟上滑手势。
+     */
+    fun scrollForward(): Boolean {
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        if (root != null) {
+            runCatching {
+                val list = root.findAccessibilityNodeInfosByViewId("")
+                // 直接对 root 试滚动
+                if (root.isScrollable) {
+                    val ok = root.performAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    )
+                    if (ok) {
+                        Diag.log("vaction", "scrollForward via node")
+                        return true
+                    }
+                }
+                // 遍历找可滚动节点
+                val scrollable = findScrollable(root)
+                if (scrollable != null) {
+                    val ok = scrollable.performAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    )
+                    if (ok) {
+                        Diag.log("vaction", "scrollForward via child")
+                        return true
+                    }
+                }
+            }
+        }
+        // 退化为手势：从下往上滑
+        return swipeUp()
+    }
+
+    /** 向上滚动。 */
+    fun scrollBackward(): Boolean {
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        if (root != null) {
+            runCatching {
+                if (root.isScrollable) {
+                    val ok = root.performAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    )
+                    if (ok) return true
+                }
+                val scrollable = findScrollable(root)
+                if (scrollable != null) {
+                    val ok = scrollable.performAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    )
+                    if (ok) return true
+                }
+            }
+        }
+        return swipeDown()
+    }
+
+    /** 找第一个可滚动节点。 */
+    private fun findScrollable(
+        root: android.view.accessibility.AccessibilityNodeInfo,
+    ): android.view.accessibility.AccessibilityNodeInfo? {
+        val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+        queue.add(root)
+        var guard = 0
+        while (queue.isNotEmpty() && guard < 60) {
+            guard++
+            val n = queue.removeFirst()
+            if (n.isScrollable) return n
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return null
+    }
+
+    /** 手势上滑（内容上移 = 看下面）。 */
+    private fun swipeUp(): Boolean = runCatching {
+        val dm = resources.displayMetrics
+        val x = dm.widthPixels / 2f
+        val y1 = dm.heightPixels * 0.75f
+        val y2 = dm.heightPixels * 0.25f
+        val path = android.graphics.Path().apply {
+            moveTo(x, y1)
+            lineTo(x, y2)
+        }
+        val stroke = android.accessibilityservice.GestureDescription.StrokeDescription(
+            path, 0, 300
+        )
+        val gesture = android.accessibilityservice.GestureDescription.Builder()
+            .addStroke(stroke).build()
+        dispatchGesture(gesture, null, null)
+    }.getOrDefault(false)
+
+    /** 手势下滑。 */
+    private fun swipeDown(): Boolean = runCatching {
+        val dm = resources.displayMetrics
+        val x = dm.widthPixels / 2f
+        val y1 = dm.heightPixels * 0.25f
+        val y2 = dm.heightPixels * 0.75f
+        val path = android.graphics.Path().apply {
+            moveTo(x, y1)
+            lineTo(x, y2)
+        }
+        val stroke = android.accessibilityservice.GestureDescription.StrokeDescription(
+            path, 0, 300
+        )
+        val gesture = android.accessibilityservice.GestureDescription.Builder()
+            .addStroke(stroke).build()
+        dispatchGesture(gesture, null, null)
+    }.getOrDefault(false)
+
+    /**
+     * 查找含指定文字的节点并点击。
+     *
+     * 读屏会拦截 ACTION_CLICK，所以优先 dispatchGesture 模拟真实触摸。
+     */
+    /**
+     * 同义词表 —— 界面按钮叫法千奇百怪，光「发送」就有好几种。
+     *
+     * 踩过的坑：用户说「发出去吧」，但 tapByText("发送") 找不到，
+     * 因为按钮可能叫「发送消息」「Send」，或者只有 icon 没文字。
+     */
+    private fun synonyms(word: String): List<String> {
+        val base = listOf(word)
+        val extra = when {
+            word.contains("发送") || word.contains("发出") ->
+                listOf("发送", "发送消息", "发出", "Send", "send", "提交", "完成", "✓")
+            word.contains("确定") || word.contains("确认") ->
+                listOf("确定", "确认", "好", "OK", "Ok", "ok", "同意")
+            word.contains("取消") || word.contains("关闭") ->
+                listOf("取消", "关闭", "Cancel", "cancel", "×", "✕")
+            word.contains("重试") || word.contains("再试") ->
+                listOf("重试", "再试", "重新加载", "刷新", "Retry", "retry")
+            word.contains("返回") ->
+                listOf("返回", "后退", "Back", "back")
+            word == "是" -> listOf("是", "确定", "好", "Yes", "yes", "同意")
+            word == "否" -> listOf("否", "取消", "不", "No", "no")
+            else -> emptyList()
+        }
+        return (base + extra).distinct()
+    }
+
+    fun tapByText(text: String): Boolean {
+        if (text.isBlank()) return false
+
+        val cands = synonyms(text)
+        Diag.log("vaction", "tapByText 候选: ${cands.joinToString("/")}")
+
+        // ══ 两轮：当前屏 → 滚动一屏再找 ══
+        for (round in 0..1) {
+            if (round > 0) {
+                val scrolled = runCatching { scrollForward() }.getOrDefault(false)
+                if (!scrolled) {
+                    Diag.log("vaction", "tapByText 滚不动，放弃滚动查找")
+                    break
+                }
+                android.os.SystemClock.sleep(320)
+                Diag.log("vaction", "tapByText 滚动后重试")
+            }
+
+            val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+            runCatching { rootInActiveWindow }?.getOrNull()?.let { roots.add(it) }
+            runCatching {
+                windows?.forEach { w ->
+                    runCatching { w.root }.getOrNull()?.let { roots.add(it) }
+                }
+            }
+
+            for (root in roots) {
+                // 匹配 text 或 contentDescription
+                val found = runCatching {
+                    bfsFind(root) { n ->
+                        val s = n.text?.toString()?.trim().orEmpty()
+                        val d = n.contentDescription?.toString()?.trim().orEmpty()
+                        cands.any { c ->
+                            s == c || s.contains(c) || d == c || d.contains(c)
+                        }
+                    }
+                }.getOrNull() ?: continue
+
+                // ① 优先真实触摸（读屏会拦 ACTION_CLICK）
+                val rect = android.graphics.Rect()
+                runCatching { found.getBoundsInScreen(rect) }
+                if (rect.width() > 0 && rect.height() > 0) {
+                    val ok = runCatching {
+                        val path = android.graphics.Path().apply {
+                            moveTo(rect.exactCenterX(), rect.exactCenterY())
+                        }
+                        val stroke = android.accessibilityservice.GestureDescription
+                            .StrokeDescription(path, 0, 60)
+                        val g = android.accessibilityservice.GestureDescription.Builder()
+                            .addStroke(stroke).build()
+                        dispatchGesture(g, null, null)
+                    }.getOrDefault(false)
+                    if (ok) {
+                        Diag.log("vaction", "tapByText 手势点击：$text")
+                        return true
+                    }
+                }
+
+                // ② 退化：ACTION_CLICK（向上找可点击祖先）
+                val ok2 = runCatching {
+                    var n: android.view.accessibility.AccessibilityNodeInfo? = found
+                    var hops = 0
+                    while (n != null && hops < 6) {
+                        if (n.isClickable) {
+                            return@runCatching n.performAction(
+                                android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
+                            )
+                        }
+                        n = n.parent
+                        hops++
+                    }
+                    false
+                }.getOrDefault(false)
+                if (ok2) {
+                    Diag.log("vaction", "tapByText ACTION_CLICK：$text")
+                    return true
+                }
+            }
+        }
+
+        Diag.log("vaction", "tapByText 没找到：$text")
+        return false
+    }
+
+    /** 广度优先查找节点。 */
+    private fun bfsFind(
+        root: android.view.accessibility.AccessibilityNodeInfo,
+        pred: (android.view.accessibility.AccessibilityNodeInfo) -> Boolean,
+    ): android.view.accessibility.AccessibilityNodeInfo? {
+        val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+        queue.add(root)
+        var guard = 0
+        while (queue.isNotEmpty() && guard < 200) {
+            guard++
+            val n = queue.removeFirst()
+            if (pred(n)) return n
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return null
+    }
+
+
     companion object {
         const val COMP = "com.merin.a11yguard2/com.merin.a11yguard2.GuardA11yService"
 
@@ -1331,10 +1915,45 @@ class GuardA11yService : AccessibilityService() {
  */
 object SelfHeal {
     /** 返回补回成功的条数；只补缺失项，不动其它服务条目。 */
-    fun sync(ctx: Context, reason: String): Int {
+    /**
+     * 消耗一次每日写入配额。
+     *
+     * ColorOS 每次写 enabled_accessibility_services 都弹窗，
+     * 用户要求「每天最多弹一次」。
+     *
+     * 存两个值：
+     *   heal_day     上次写入的日期（yyyyMMdd）
+     *   heal_count   当天已写次数
+     *
+     * @return true=还能写（已扣减），false=今天用完了
+     */
+    private fun consumeDailyQuota(ctx: Context): Boolean {
+        val sp = SvcRepo.prefs(ctx)
+        val today = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US)
+            .format(java.util.Date())
+
+        val lastDay = sp.getString("heal_day", "").orEmpty()
+        var count = if (lastDay == today) sp.getInt("heal_count", 0) else 0
+
+        // 每天 1 次
+        if (count >= 1) {
+            Diag.log("assess", "今日已写 $count 次（上限 1），跳过")
+            return false
+        }
+
+        count++
+        sp.edit()
+            .putString("heal_day", today)
+            .putInt("heal_count", count)
+            .apply()
+        Diag.log("assess", "消耗配额 $count/1（$today）")
+        return true
+    }
+
+        fun sync(ctx: Context, reason: String): Int {
         val prefs = SvcRepo.prefs(ctx)
         val locked = AppSettings.lockedComps(ctx)
-        val want = buildList {
+        val desired = buildList {
             if (prefs.getBoolean("desired_on", false)) {
                 add(GuardA11yService.COMP)
                 if (AppSettings.tapDesiredOn(ctx)) add(TapAgentService.COMP)
@@ -1350,21 +1969,88 @@ object SelfHeal {
                 add(TapAgentService.COMP)
             }
             addAll(locked)
-        }.map { SvcRepo.normalize(it) }.distinct().filter { !SvcRepo.isEnabled(ctx, it) }
+        }.map { SvcRepo.normalize(it) }.distinct()
+
+        // ══ 只按 settings 字符串判断，不看绑定状态 ══
+        //
+        // 踩过的坑：原来用 SvcRepo.isEnabled()，它包含「服务是否绑定」的判断。
+        // App 刚启动时服务还没绑定 → 误判为「未启用」→ 反复写系统设置
+        // → 反复弹「检测到无障碍权限」。
+        //
+        // 实际上 settings 里有这个字符串就够了，系统会自己绑定。
+        val rawNow = runCatching {
+            android.provider.Settings.Secure.getString(
+                ctx.contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull().orEmpty()
+
+        val want = desired.filter { comp -> !rawNow.contains(comp) }
 
         if (want.isEmpty()) {
             Diag.log("assess", "reason=$reason 无需补回")
             return 0
         }
+
+        // ══ 分级：哪些必须写，哪些可以等 ══
+        //
+        // 用户反馈："检测到无障碍权限这个还是太烦人了，
+        // 弹出的次数太多了。每天应该弹一次就结束。"
+        //
+        // 每次写 enabled_accessibility_services 都会让 ColorOS 弹窗。
+        //
+        // 但不能一刀切不写 —— 服务真丢了必须补回，否则 App 就废了。
+        //
+        // 分级依据：settings 字符串里有没有这个组件
+        //   urgent：字符串都没有 → 真丢了 → 必须写（不受配额限制）
+        //   normal：字符串在，只是没绑定 → 等它自己绑 → 受配额限制
+        val rawSetting = runCatching {
+            android.provider.Settings.Secure.getString(
+                ctx.contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull().orEmpty()
+
+        val urgent = want.filter { comp ->
+            !rawSetting.contains(SvcRepo.normalize(comp))
+        }
+        val normal = want - urgent.toSet()
+
+        Diag.log(
+            "assess",
+            "reason=$reason 待补 ${want.size} 个：真丢失 ${urgent.size}，未绑定 ${normal.size}"
+        )
+
+        // 真丢失的必须补（不受配额限制）
+        val toWrite = ArrayList<String>()
+        toWrite.addAll(urgent)
+
+        // 未绑定的受配额限制
+        if (normal.isNotEmpty()) {
+            if (consumeDailyQuota(ctx)) {
+                toWrite.addAll(normal)
+            } else {
+                Diag.log(
+                    "assess",
+                    "reason=$reason 今日配额已用完，跳过未绑定的 ${normal.size} 个"
+                )
+            }
+        }
+
+        if (toWrite.isEmpty()) {
+            Diag.log("assess", "reason=$reason 无需写入（全部可等）")
+            return 0
+        }
+
         var ok = 0
-        want.forEach { comp ->
+        toWrite.forEach { comp ->
             val res = ToggleRouter.toggle(ctx, comp, true)
             if (res.ok) ok++
             Diag.log("keep", "restore reason=$reason target=$comp ok=${res.ok}")
             if (locked.contains(comp)) AppSettings.markLockBroken(ctx, comp, !res.ok)
         }
-        AppSettings.markHeal(ctx, reason, "$ok/${want.size}")
-        Diag.log("assess", "reason=$reason restored=$ok/${want.size}")
+        AppSettings.markHeal(ctx, reason, "$ok/${toWrite.size}")
+        Diag.log("assess", "reason=$reason restored=$ok/${toWrite.size}")
         return ok
     }
 }

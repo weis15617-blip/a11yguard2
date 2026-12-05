@@ -126,25 +126,27 @@ object BackTapRuntime {
      */
     private fun handleTrigger(ev: BackTapLogic.TapEvent) {
         val c = ctxRef ?: return
-        val dbl = AppSettings.backTapTarget(c)
-        val triple = AppSettings.backTapTripleTarget(c)
 
-        // 任一目标非空即可响应：早期版本要求双击目标必须存在，
-        // 导致「只配了三击」时敲击识别成功却什么都不做。
-        val target = when {
-            ev.taps >= 3 && triple.isNotEmpty() -> triple
-            dbl.isNotEmpty() -> dbl
-            // 双击目标没配、但三击配了 → 双击也走三击目标（避免"没反应"）
-            triple.isNotEmpty() -> triple
-            else -> ""
+        // 按实际敲击次数取目标，支持回退：
+        //   敲 5 次但只配了 3 次 → 用 3 次的目标（避免"没反应"）
+        //   敲 5 次什么都没配 → 用 2 次的目标
+        val taps = ev.taps.coerceIn(2, 10)
+        var target = ""
+        var usedTaps = taps
+        for (n in taps downTo 2) {
+            val tt = AppSettings.backTapTargetFor(c, n)
+            if (tt.isNotEmpty()) {
+                target = tt
+                usedTaps = n
+                break
+            }
         }
+
         if (target.isEmpty()) {
-            // 同上：不震，避免与 Watcher 的震动叠加
-            Diag.log("backtap", "trigger but no target（设置里未选择目标服务）")
+            Diag.log("backtap", "trigger taps=$taps 但没有任何目标服务（设置里全是空白）")
             return
         }
-        val kind = if (ev.taps >= 3) "三击" else "双击"
-        Diag.log("backtap", "$kind → ${SvcRepo.normalize(target)}")
+        Diag.log("backtap", "trigger taps=$taps → 用${usedTaps}次目标 ${SvcRepo.normalize(target)}")
         Triggers.runAction(c, target, "backtap")
     }
 }

@@ -42,7 +42,7 @@ import kotlin.math.abs
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val PAGE_COUNT = 6
+        private const val PAGE_COUNT = 5
 
         // 颜色全部走 Material 3 主题（res/values/colors.xml），
         // 这里保留旧常量名作为"语义别名"，避免改动上百处调用点。
@@ -176,7 +176,7 @@ class MainActivity : AppCompatActivity() {
         return best.name
     }
 
-    private val titles = arrayOf("概览", "服务", "手势", "语音", "设置", "诊断")
+    private val titles = arrayOf("概览", "服务", "手势", "设置", "诊断")
     private val icons = intArrayOf(
         android.R.drawable.ic_menu_compass,
         android.R.drawable.ic_menu_sort_by_size,
@@ -195,16 +195,6 @@ class MainActivity : AppCompatActivity() {
         // （可能是系统以 START_STICKY 拉起时走了不同路径）。
         // 这里再检查一次，延迟 5 秒等界面稳定。
         runCatching {
-            if (AppSettings.voiceAlwaysListen(this) && VoiceEngine.ready(this)) {
-                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                    Thread {
-                        runCatching {
-                            val ok = VoiceEngine.start(applicationContext)
-                            Diag.log("voice", "MainActivity 拉起持续聆听: $ok")
-                        }
-                    }.start()
-                }, 5000L)
-            }
         }
 
         // 用户主动打开 App → 清零崩溃计数（表示这次不是崩溃重启）
@@ -594,8 +584,7 @@ class MainActivity : AppCompatActivity() {
         0 -> pageHome()
         1 -> pageServices()
         2 -> pageGestures()
-        3 -> pageVoice()
-        4 -> pageSettings()
+        3 -> pageSettings()
         else -> pageDiag()
     }
 
@@ -712,7 +701,14 @@ class MainActivity : AppCompatActivity() {
             SvcRepo.normalize(GuardA11yService.COMP),
             SvcRepo.normalize(TapAgentService.COMP)
         )
-        val others = rows.filter { SvcRepo.normalize(it.comp) !in selfComps }
+        // 同时排除「已隐藏」的服务 —— 用户明确说过这些不该出现在主页。
+        // 用户原话：「我隐藏的那些服务啊，都是不应该显示在这个主页了」
+        val hiddenSet = AppSettings.hiddenSvcList(this)
+            .map { SvcRepo.normalize(it) }.toSet()
+        val others = rows.filter {
+            SvcRepo.normalize(it.comp) !in selfComps &&
+                SvcRepo.normalize(it.comp) !in hiddenSet
+        }
 
         val enabled = others.filter { it.enabled }.sortedBy { it.label.lowercase() }
         val pinned = others.filter { !it.enabled && isPinned(it.comp, it.pkg) }
@@ -864,34 +860,64 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 服务卡片的操作菜单。
+     *
+     * 为什么从 PopupMenu 改成 AlertDialog：
+     *   PopupMenu 在网格布局里位置飘忽（贴着屏幕边缘、被卡片挡住），
+     *   且读屏焦点会跳到别处。AlertDialog 居中、焦点稳定、选项更长也不截断。
+     *
+     * 用户原话：
+     *   「长按以后，它不是弹出来什么置顶」
+     *   「在弹出来的框子里加一个隐藏」
+     */
     private fun showServiceMenu(anchor: View, label: String, comp: String) {
         val locked = lockedList().any { SvcRepo.normalize(it) == SvcRepo.normalize(comp) }
         val pkg = comp.substringBefore('/')
         val pinned = isPinned(comp, pkg)
-        val pm = PopupMenu(this, anchor)
-        pm.menu.add(0, 1, 0, MenuTitles.lock(locked))
-        pm.menu.add(0, 2, 1, MenuTitles.pin(pinned))
-        // 改名：很多服务名是英文的，语音识别很难命中，改成「一号」这种中文名更可靠
-        pm.menu.add(0, 3, 2, "改名字（便于语音唤醒）")
-        pm.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                1 -> {
-                    setLockedComp(comp, !locked)
-                    true
+        val hidden = AppSettings.isHiddenSvc(this, comp)
+        val enabled = SvcRepo.isEnabled(this, comp)
+
+        val items = mutableListOf<String>()
+        items.add(if (enabled) "关闭此服务" else "开启此服务")
+        items.add(if (locked) "解除加锁" else "加锁（禁止关闭）")
+        items.add(if (pinned) "取消置顶" else "置顶到最前")
+        items.add("发送到桌面（点图标即切换）")
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(label)
+            .setItems(items.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> {
+                        // 读屏要互斥：开一个就关别的，否则会同时开两个读屏
+                        // 用户原话：「长按这个图标啊，点击开启服务的时候，
+                        //           会开启两个服务」——就是这个原因
+                        if (pkg in AssistantBridge.SCREEN_READERS ||
+                            AssistantBridge.isScreenReader(pkg)) {
+                            if (enabled) {
+                                toggleService(comp, false, label)
+                            } else {
+                                Triggers.switchReader(this, comp, "menu-longpress")
+                            }
+                        } else {
+                            toggleService(comp, !enabled, label)
+                        }
+                    }
+                    1 -> {
+                        setLockedComp(comp, !locked)
+                        fillServices()
+                    }
+                    2 -> {
+                        setPinnedPkg(pkg, !pinned)
+                        fillServices()
+                    }
+                    3 -> requestPinShortcut(comp, label)
                 }
-                2 -> {
-                    setPinnedPkg(pkg, !pinned)
-                    true
-                }
-                3 -> {
-                    editAlias(comp, label)
-                    true
-                }
-                else -> false
             }
-        }
-        pm.show()
-        Diag.log("menu", "target=$comp label=$label shown locked=$locked pinned=$pinned")
+            .setNegativeButton("取消", null)
+            .show()
+
+        Diag.log("menu", "target=$comp label=$label hidden=$hidden locked=$locked pinned=$pinned enabled=$enabled")
     }
 
     /** 网格：每个服务 = 一个圆形按钮（图标即开关，外圈表示状态），名称在圆下单独一行。 */
@@ -915,7 +941,20 @@ class MainActivity : AppCompatActivity() {
                 appIcon = r.icon
                 on = r.enabled
                 locked = AppSettings.isLocked(this@MainActivity, r.comp)
-                onToggle = { toggleService(r.comp, !r.enabled, r.label) }
+                onToggle = {
+                    if (AssistantBridge.isScreenReader(r.pkg)) {
+                        // 读屏：开这个 = 关别的（互斥）
+                        if (r.enabled) {
+                            // 已开启 → 直接关闭（单选场景）
+                            toggleService(r.comp, false, r.label)
+                        } else {
+                            Triggers.switchReader(this@MainActivity, r.comp, "svc-card")
+                        }
+                    } else {
+                        // 其他辅助功能：独立开关，不互切
+                        toggleService(r.comp, !r.enabled, r.label)
+                    }
+                }
             }
             attachServiceMenu(btn, r.label, r.comp)
             cell.addView(btn, LinearLayout.LayoutParams(dp(circleDp.toInt()), dp(circleDp.toInt())))
@@ -1180,6 +1219,21 @@ class MainActivity : AppCompatActivity() {
         }
         ll.addView(cardWrap(onlyUser), wrap().apply { topMargin = dp(6) })
 
+        // ── 读屏轮询 ──
+        ll.addView(sectionTitle("读屏轮询"))
+
+        // 点击 = 勾选轮询列表；长按 = 绑定到某个手势
+        val rotateRow = selectorRow("轮询服务", rotateSummary()) {
+            showRotatePicker()
+        }
+        rotateRow.isLongClickable = true
+        rotateRow.setOnLongClickListener {
+            showRotateGesturePicker()
+            true
+        }
+        rotateRow.contentDescription = "轮询服务，${rotateSummary()}。点击选择读屏，长按绑定手势"
+        ll.addView(cardWrap(rotateRow))
+
         svcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         ll.addView(svcList)
         fillServices()
@@ -1224,202 +1278,280 @@ class MainActivity : AppCompatActivity() {
         }
         if (rows.isEmpty()) {
             svcList.addView(hint("当前没有枚举到任何辅助功能服务"))
+            return
         }
-        addServiceGrid(svcList, rows, 80f)
+        fillServicesGrouped(rows)
         Diag.log("svclist", "count=${rows.size} items=[${rows.joinToString("|") { it.comp + "@" + it.label + (if (it.enabled) "*" else "") }}]")
     }
+
+    /**
+     * 把服务列表按「读屏 / 其他」分组。
+     *
+     * 设计依据（用户原话）：
+     *   「默认的把读屏软件全部展示，而那些呢，就默认就折叠，你想用就打开它」
+     *   「跟读屏不相干的，就放在其他类里面。这样的话，如果你想用就去用，
+     *     不想用咱们就以读屏软件为主」
+     *
+     * 读屏软件平铺 —— 那是盲人每天要用的刚需，不能藏。
+     * 其他辅助功能折叠 —— 用得少，藏起来避免干扰焦点。
+     */
+    /**
+     * 三个分组：读屏软件 / 其他辅助功能 / 已隐藏。
+     *
+     * 用户原话：
+     *   「默认的把读屏软件全部展示，那些呢，就默认就折叠」
+     *   「有些服务是辅助服务，可以直接隐藏起来」
+     *   「隐藏里面再加一个折叠，打开隐藏也可以开启或者关闭一些服务」
+     */
+    /**
+     * 两个分组：读屏软件（平铺）/ 其他辅助功能（折叠）。
+     *
+     * 用户原话：
+     *   「默认的把读屏软件全部展示，那些呢，就默认就折叠」
+     *   「其实隐藏不需要隐藏，就是默认折叠就行了，这样子还比较简单」
+     *
+     * 所以不再有「已隐藏」这个独立分组 —— 非读屏的服务本来就都在
+     * 「其他辅助功能」折叠区里，想用展开就行，不需要先手动隐藏。
+     */
+    private fun fillServicesGrouped(rows: List<SvcRow>) {
+        val readers = rows.filter { AssistantBridge.isScreenReader(it.pkg) }
+        val others = rows.filter { !AssistantBridge.isScreenReader(it.pkg) }
+
+        if (readers.isNotEmpty()) {
+            svcList.addView(sectionTitle("读屏软件（${readers.size}）"))
+            addServiceGrid(svcList, readers, 80f)
+        }
+
+        if (others.isNotEmpty()) {
+            svcList.addView(foldHeader(
+                title = "其他辅助功能（${others.size}）",
+                isOpen = AppSettings.othersExpanded(this),
+                hint = "其他辅助功能"
+            ) { AppSettings.setOthersExpanded(this, !AppSettings.othersExpanded(this)); fillServices() })
+            if (AppSettings.othersExpanded(this)) addServiceGrid(svcList, others, 80f)
+        }
+    }
+
+    /** 折叠分组标题：整行可点，读屏会念出展开状态与数量。 */
+    private fun foldHeader(
+        title: String,
+        isOpen: Boolean,
+        hint: String,
+        onClick: () -> Unit
+    ): TextView = TextView(this).apply {
+        text = (if (isOpen) "▾ " else "▸ ") + title
+        textSize = 16f
+        setTextColor(Color.parseColor(TEXT))
+        isFocusable = true
+        setPadding(dp(12), dp(16), dp(12), dp(16))
+        contentDescription =
+            (if (isOpen) "$hint，已展开，点击折叠" else "$hint，已折叠，点击展开")
+        setOnClickListener { onClick() }
+    }
+
+    // ---------- 读屏轮询 ----------
+
+    /** 轮询列表的摘要文字，显示在设置行右侧。 */
+    private fun rotateSummary(): String {
+        val list = AppSettings.rotateList(this)
+        if (list.isEmpty()) return "未选择"
+        val names = list.map { SvcRepo.labelOf(this, it) }
+        return if (names.size <= 3) names.joinToString("、")
+        else names.take(2).joinToString("、") + " 等 ${names.size} 个"
+    }
+
+    /**
+     * 读屏轮询多选。
+     *
+     * 只列读屏软件（AssistantBridge.isScreenReader），
+     * 因为轮询的意义是「换一个读屏干活」，其他辅助功能没有这个需求。
+     *
+     * 用户原话：
+     *   「我觉得这个轮询服务啊，应该有一个列表，自己可以勾选哪些服务
+     *     作为轮询服务，这样子还是挺合理的。」
+     */
+    private fun showRotatePicker() {
+        Thread {
+            val all = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
+            val readers = all
+                .filter { it.label.isNotBlank() && AssistantBridge.isScreenReader(it.pkg) }
+                .sortedBy { it.label.lowercase() }
+            runOnUiThread { buildRotateDialog(readers) }
+        }.start()
+    }
+
+    /**
+     * 把「轮询下一个读屏」绑定到某个手势。
+     *
+     * 用户原话：
+     *   「这个轮询开关的还是没有一个绑定手势的服务，我没找到。
+     *     你可以直接在这个轮询开关长按绑定手势也可以，
+     *     或者是加一个这个手势这个入口也行。」
+     *
+     * 六个可绑位置：
+     *   摇一摇 / 双击上键 / 三击上键 / 双击下键 / 三击下键 / 背面敲击（第 2 次）
+     */
+    private fun showRotateGesturePicker() {
+        if (AppSettings.rotateList(this).isEmpty()) {
+            toast("请先点「轮询服务」勾选至少一个读屏")
+            return
+        }
+
+        // 当前位置标记
+        val cur = when {
+            AppSettings.shakeTarget(this) == AppSettings.ACT_ROTATE -> "摇一摇"
+            AppSettings.volUpTarget(this) == AppSettings.ACT_ROTATE -> "双击上键"
+            AppSettings.volUpTripleTarget(this) == AppSettings.ACT_ROTATE -> "三击上键"
+            AppSettings.volDownTarget(this) == AppSettings.ACT_ROTATE -> "双击下键"
+            AppSettings.volDownTripleTarget(this) == AppSettings.ACT_ROTATE -> "三击下键"
+            AppSettings.backTapTarget(this) == AppSettings.ACT_ROTATE -> "背面敲击"
+            else -> "未绑定"
+        }
+
+        val opts = arrayOf(
+            "摇一摇",
+            "双击上键",
+            "三击上键",
+            "双击下键",
+            "三击下键",
+            "背面敲击（2 次）",
+            "解除绑定"
+        )
+        val checked = opts.indexOfFirst {
+            it.startsWith(cur) || (cur == "未绑定" && it == "解除绑定")
+        }
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("轮询绑定到哪个手势？（当前：$cur）")
+            .setSingleChoiceItems(opts, checked) { d, which ->
+                when (which) {
+                    0 -> prefs.edit().putString("shake_target", AppSettings.ACT_ROTATE).apply()
+                    1 -> prefs.edit().putString("volup_target", AppSettings.ACT_ROTATE).apply()
+                    2 -> prefs.edit().putString("volup_triple_target", AppSettings.ACT_ROTATE).apply()
+                    3 -> prefs.edit().putString("voldown_target", AppSettings.ACT_ROTATE).apply()
+                    4 -> prefs.edit().putString("voldown_triple_target", AppSettings.ACT_ROTATE).apply()
+                    5 -> AppSettings.setBackTapTargetFor(this, 2, AppSettings.ACT_ROTATE)
+                    6 -> {
+                        // 解除：把所有指向 ACT_ROTATE 的手势清空
+                        val sp = prefs.edit()
+                        if (AppSettings.shakeTarget(this) == AppSettings.ACT_ROTATE)
+                            sp.putString("shake_target", "")
+                        if (AppSettings.volUpTarget(this) == AppSettings.ACT_ROTATE)
+                            sp.putString("volup_target", "")
+                        if (AppSettings.volUpTripleTarget(this) == AppSettings.ACT_ROTATE)
+                            sp.putString("volup_triple_target", "")
+                        if (AppSettings.volDownTarget(this) == AppSettings.ACT_ROTATE)
+                            sp.putString("voldown_target", "")
+                        if (AppSettings.volDownTripleTarget(this) == AppSettings.ACT_ROTATE)
+                            sp.putString("voldown_triple_target", "")
+                        if (AppSettings.backTapTargetFor(this, 2) == AppSettings.ACT_ROTATE)
+                            AppSettings.setBackTapTargetFor(this, 2, "")
+                        sp.apply()
+                    }
+                }
+                Diag.log("rotate", "绑定手势 -> ${opts[which]}")
+                toast("${opts[which]} 已设置为轮询")
+                d.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun buildRotateDialog(readers: List<SvcRow>) {
+        if (readers.isEmpty()) {
+            toast("没有找到读屏软件")
+            return
+        }
+        val chosen = AppSettings.rotateList(this).map { SvcRepo.normalize(it) }.toMutableList()
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        box.addView(TextView(this).apply {
+            text = "勾选的读屏会按下面的顺序轮换："
+            textSize = 13f
+            setTextColor(Color.parseColor(SUB))
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val checks = LinkedHashMap<String, androidx.appcompat.widget.AppCompatCheckBox>()
+        for (r in readers) {
+            val norm = SvcRepo.normalize(r.comp)
+            val cb = androidx.appcompat.widget.AppCompatCheckBox(this).apply {
+                text = r.label + if (r.enabled) "（当前已开）" else ""
+                textSize = 15f
+                setTextColor(Color.parseColor(TEXT))
+                isChecked = norm in chosen
+                isFocusable = true
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+            }
+            checks[norm] = cb
+            box.addView(cb)
+        }
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("选择轮询的读屏")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("保存") { _, _ ->
+                // 保持 readers 的展示顺序，筛出勾选的
+                val picked = readers
+                    .map { SvcRepo.normalize(it.comp) }
+                    .filter { checks[it]?.isChecked == true }
+                AppSettings.setRotateList(this, picked)
+                Diag.log("rotate", "保存轮询列表：${picked.size} 个")
+                toast(if (picked.isEmpty()) "已清空轮询列表" else "已选择 ${picked.size} 个读屏")
+                window.decorView.post { invalidateCurrentPage() }
+                if (::svcList.isInitialized) fillServices()
+            }
+            .setNegativeButton("取消", null)
+            .setNeutralButton("清空") { _, _ ->
+                AppSettings.setRotateList(this, emptyList())
+                toast("已清空轮询列表")
+                window.decorView.post { invalidateCurrentPage() }
+            }
+            .show()
+    }
+
+
 
     // ---------- 手势（音量键 / 摇一摇 / 锁屏动作） ----------
 
     // ---------- 语音 ----------
 
-    private fun pageVoice(): View {
-        val ll = column()
 
-        // ══ 读取所有状态 ══
-        val listening = VoiceEngine.isListening()
-        val alwaysOn = AppSettings.voiceAlwaysListen(this)
-        val items = AppSettings.wakeWordItems(this)
-        val enabledCount = items.count { it.enabled }
-        val disabledCount = items.size - enabledCount
-        val gesture = AppSettings.voiceGesture(this)
-        val gestureLabel = when (gesture) {
-            "shake" -> "摇一摇"
-            "backtap" -> "背面双击"
-            "volup" -> "双击上键"
-            "voldown" -> "双击下键"
-            else -> "不使用"
-        }
 
-        // ══════════ ① 开关状态 ══════════
-        ll.addView(sectionTitle("语音开关"))
+    /**
+     * 唤醒灵敏度三档。
+     *
+     * 用户反馈"误触率太高"，给三档自己权衡：
+     *   严格 0.40 — 误触极少，要说得清楚
+     *   标准 0.25 — 默认
+     *   宽松 0.12 — 好说，但容易误触
+     */
+    private fun showSensitivity() {
+        val levels = arrayOf(
+            AppSettings.SENS_STRICT to "严格（不易误触，要说清楚）",
+            AppSettings.SENS_NORMAL to "标准（推荐）",
+            AppSettings.SENS_LOOSE to "宽松（好识别，可能误触）",
+        )
+        val cur = AppSettings.voiceSensitivity(this)
+        val curIdx = levels.indexOfFirst { it.first == cur }.coerceAtLeast(0)
 
-        // 总开关（大按钮，状态明确）
-        ll.addView(cardWrap(
-            TextView(this).apply {
-                text = if (listening) "语音识别：已开启" else "语音识别：已关闭"
-                textSize = 17f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(Color.parseColor(if (listening) GREEN else SUB))
-                setPadding(dp(16), dp(18), dp(16), dp(18))
-                isClickable = true
-                isFocusable = true
-                contentDescription = buildString {
-                    append(if (listening) "语音识别已开启" else "语音识别已关闭")
-                    append("。双击")
-                    append(if (listening) "关闭" else "开启")
-                }
-                setOnClickListener {
-                    if (VoiceEngine.isListening()) {
-                        VoiceEngine.stop()
-                        toast("语音识别已关闭")
-                    } else {
-                        val ok = VoiceEngine.start(this@MainActivity)
-                        toast(if (ok) "语音识别已开启" else "启动失败，请检查录音权限")
-                    }
-                    invalidateCurrentPage()
-                }
-            }
-        ))
-
-        // 持续聆听开关（勾选框，状态明确）
-        val alwaysCb = CheckBox(this).apply {
-            text = if (alwaysOn) "持续聆听：已开启" else "持续聆听：已关闭"
-            textSize = 15f
-            isChecked = alwaysOn
-            isFocusable = true
-            setTextColor(Color.parseColor(TEXT))
-            setPadding(dp(10), dp(12), dp(10), dp(12))
-            contentDescription = buildString {
-                append(if (alwaysOn) "持续聆听已开启" else "持续聆听已关闭")
-                append("。开启后麦克风常开，随时可以说话")
-            }
-            setOnCheckedChangeListener { _, checked ->
-                AppSettings.setVoiceAlwaysListen(this@MainActivity, checked)
-                text = if (checked) "持续聆听：已开启" else "持续聆听：已关闭"
-                if (checked) {
-                    VoiceEngine.start(this@MainActivity)
-                    toast("持续聆听已开启")
-                } else {
-                    VoiceEngine.stop()
-                    toast("持续聆听已关闭")
-                }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("唤醒灵敏度")
+            .setMessage("误触多就选严格；说了不反应就选宽松。\n改完需要重新开启语音。")
+            .setSingleChoiceItems(
+                levels.map { it.second }.toTypedArray(), curIdx
+            ) { d, which ->
+                AppSettings.setVoiceSensitivity(this, levels[which].first)
+                d.dismiss()
+                toast("已设为${levels[which].second}")
                 invalidateCurrentPage()
             }
-        }
-        ll.addView(cardWrap(alwaysCb))
-
-        // 暂停识别（临时闭嘴，编辑设置时用）
-        ll.addView(cardWrap(clickRow(
-            if (VoiceEngine.isListening()) "暂停识别（临时关闭麦克风）" else "识别已暂停"
-        ) {
-            if (VoiceEngine.isListening()) {
-                VoiceEngine.stop()
-                toast("已暂停识别。编辑设置时不会被误触发")
-            } else {
-                val ok = VoiceEngine.start(this)
-                toast(if (ok) "已恢复识别" else "启动失败")
-            }
-            invalidateCurrentPage()
-        }))
-
-        // ══════════ ② 关键词 ══════════
-        ll.addView(sectionTitle("关键词"))
-
-        // 状态行（只读）
-        val kwStatus = when {
-            items.isEmpty() -> "还没有关键词"
-            disabledCount > 0 -> "$enabledCount 个启用 · $disabledCount 个关闭"
-            else -> "$enabledCount 个，全部启用"
-        }
-        ll.addView(cardWrap(
-            TextView(this).apply {
-                text = kwStatus
-                textSize = 14f
-                setTextColor(Color.parseColor(SUB))
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-                isFocusable = true
-                contentDescription = "关键词状态：$kwStatus"
-            }
-        ))
-
-        // 关键词列表（每个显示名字 + 服务 + 开关状态）
-        if (items.isNotEmpty()) {
-            items.forEach { item ->
-                val svcName = runCatching {
-                    SvcRepo.all(this)
-                        .firstOrNull { it.comp == item.comp }?.label
-                }.getOrNull() ?: item.comp.substringAfterLast('/')
-
-                ll.addView(cardWrap(
-                    TextView(this).apply {
-                        text = (if (item.enabled) "☑ " else "☐ ") +
-                            "${item.word}  →  $svcName"
-                        textSize = 15f
-                        setTextColor(
-                            Color.parseColor(if (item.enabled) TEXT else SUB)
-                        )
-                        setPadding(dp(16), dp(14), dp(16), dp(14))
-                        isFocusable = true
-                        contentDescription = buildString {
-                            append(if (item.enabled) "已启用" else "已关闭")
-                            append("，关键词 ${item.word}，调用 $svcName")
-                        }
-                    }
-                ))
-            }
-        }
-
-        // 编辑入口
-        ll.addView(cardWrap(clickRow("编辑关键词…") {
-            VoiceUi.showEditWakeWord(this)
-        }))
-
-        // ══════════ ③ 应用屏蔽 ══════════
-        ll.addView(sectionTitle("应用屏蔽"))
-        val blockedPkgs = AppSettings.voiceBlockPkgs(this)
-        ll.addView(cardWrap(
-            TextView(this).apply {
-                text = if (blockedPkgs.isEmpty()) "未屏蔽任何应用" else "已屏蔽  个应用"
-                textSize = 14f
-                setTextColor(Color.parseColor(SUB))
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-                isFocusable = true
-            }
-        ))
-        ll.addView(cardWrap(clickRow("选择要屏蔽的应用…") {
-            VoiceUi.showAppBlock(this)
-        }))
-        ll.addView(hint("勾选的应用里不会启动语音识别（例如微信、游戏）。不勾选的（如桌面）正常识别。"))
-
-        // ══════════ ④ 手势启动 ══════════
-        ll.addView(sectionTitle("手势启动"))
-        ll.addView(cardWrap(clickRow("当前手势：$gestureLabel") {
-            val opts = arrayOf("不使用", "摇一摇", "背面双击", "双击上键", "双击下键")
-            val keys = arrayOf("", "shake", "backtap", "volup", "voldown")
-            val idx = keys.indexOf(gesture).coerceAtLeast(0)
-            MaterialAlertDialogBuilder(this)
-                .setTitle("手势启动")
-                .setSingleChoiceItems(opts, idx) { d, which ->
-                    AppSettings.setVoiceGesture(this, keys[which])
-                    toast("已设为${opts[which]}")
-                    d.dismiss()
-                    invalidateCurrentPage()
-                }
-                .setNegativeButton("取消", null)
-                .show()
-        }))
-
-        // ══════════ ④ 说明 ══════════
-        ll.addView(hint(
-            "全部离线运行，不联网、不上传音频。\n" +
-                "说关键词就能切换对应服务。\n" +
-                "关键词可随时改名字、开关、换绑服务。"
-        ))
-
-        return ScrollView(this).apply { addView(ll) }
+            .setNegativeButton("取消", null)
+            .show()
     }
-
 
     private fun pageGestures(): View {
         val ll = column()
@@ -1839,52 +1971,42 @@ class MainActivity : AppCompatActivity() {
         }
         ll.addView(cardWrap(backTapSw))
 
-        ll.addView(cardWrap(selectorRow(
-            "敲击次数",
-            "敲 ${AppSettings.backTapCount(this)} 次触发"
-        ) {
-            pickOption(
-                "背面敲击次数",
-                listOf("2" to "双击（2 次）", "3" to "三击（3 次）"),
-                AppSettings.backTapCount(this).toString()
-            ) { v ->
-                prefs.edit().putInt("backtap_count", v.toInt()).apply()
-                BackTapRuntime.reload()
-                show(2)
-            }
-        }))
 
         ll.addView(cardWrap(selectorRow("灵敏度", backTapSensitivityLabel()) {
             backTapSensitivityDialog()
         }))
 
-        ll.addView(cardWrap(selectorRow(
-            "目标服务（双击）",
-            targetLabel(AppSettings.backTapTarget(this))
-        ) {
-            pickTarget("选择背面双击要切换的服务", AppSettings.backTapTarget(this)) { c ->
-                prefs.edit().putString("backtap_target", c).apply()
-                renderBackTapTest(BackTapRuntime.lastEvent)
-                show(2)
-            }
-        }))
-
-        ll.addView(cardWrap(selectorRow(
-            "目标服务（三击）",
-            tripleLabel(AppSettings.backTapTripleTarget(this))
-        ) {
-            pickTarget(
-                "选择背面三击要切换的服务（选「无」则三击不响应，敲 2 下即触发）",
-                AppSettings.backTapTripleTarget(this)
-            ) { c ->
-                prefs.edit().putString("backtap_triple_target", c).apply()
-                BackTapRuntime.reload()
-                renderBackTapTest(BackTapRuntime.lastEvent)
-                show(2)
-            }
-        }))
+        // ── 每个敲击次数独立绑定服务（2..10，默认空白）──
+        //
+        // 用户原话：
+        //   「两次绑定的服务是什么？三次绑定的服务什么？四次绑定的服务什么？
+        //     类似于这样子，默认都是空白，自己绑定。」
+        //
+        // 空白 = 该次数不响应（回退到更小次数已配的目标）。
+        ll.addView(sectionTitle("敲击次数 → 服务"))
+        for (n in 2..10) {
+            val cur = AppSettings.backTapTargetFor(this, n)
+            val shown = if (cur.isEmpty()) "（空白，未绑定）" else targetLabel(cur)
+            ll.addView(cardWrap(selectorRow(
+                "${n} 次 → 服务",
+                shown
+            ) {
+                pickTarget(
+                    "选择背面敲 ${n} 次要切换的服务（选「无」= 空白，该次数不响应）",
+                    cur
+                ) { c ->
+                    AppSettings.setBackTapTargetFor(this, n, c)
+                    BackTapRuntime.reload()
+                    renderBackTapTest(BackTapRuntime.lastEvent)
+                    show(2)
+                }
+            }))
+        }
         ll.addView(hint(
-            "配了三击目标后，敲 2 下会先等一拍（约 0.3–0.5 秒）再判定："
+            "留空的次数不响应：敲 5 下但只绑了 3 次 → 用 3 次的服务。" 
+        ))
+        ll.addView(hint(
+            "配了更大次数的目标后，敲较小次数会先等一拍"
                 + "期间又敲了第 3 下就切「三击」服务，否则切「双击」服务。"
                 + "不配三击目标时保持原样，敲满即触发。"
         ))
@@ -2274,6 +2396,26 @@ class MainActivity : AppCompatActivity() {
             toast("已请求保活；正在修复掉线服务")
         }))
 
+        // ── 系统保活导引 ──
+        ll.addView(sectionTitle("系统保活导引"))
+
+
+        val batteryIgnored = runCatching {
+            val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        }.getOrDefault(false)
+
+        ll.addView(cardWrap(clickRow(
+            (if (batteryIgnored) "✓ " else "① ") + "电池优化白名单（最重要）" +
+                (if (batteryIgnored) "" else "  ← 未开启")
+        ) { openBatteryOptimization() }))
+
+        ll.addView(cardWrap(clickRow("② 自启动 / 后台运行权限（厂商设置）") { openAppDetail() }))
+        ll.addView(cardWrap(clickRow("③ 允许后台弹出界面（小米/OPPO/vivo）") { openAppDetail() }))
+        ll.addView(cardWrap(clickRow("④ 锁屏清理白名单（华为/荣耀）") { openAppDetail() }))
+        ll.addView(cardWrap(clickRow("⑤ 查看当前应用详情（全部权限集中地）") { openAppDetail() }))
+
+
         ll.addView(sectionTitle("保活参数"))
         ll.addView(cardWrap(selectorRow("自动修复间隔", repairLabel(AppSettings.repairIntervalMs(this))) {
             pickOption(
@@ -2395,7 +2537,6 @@ class MainActivity : AppCompatActivity() {
 
         // ══════════ 语音控制 ══════════
         ll.addView(sectionTitle("语音控制"))
-        ll.addView(cardWrap(clickRow("语音关键词") { VoiceUi.showKeywords(this) }))
 
         // ══ 语音识别（SpeechRecognizer，参照 TalkBack）══
         //
@@ -2686,7 +2827,6 @@ class MainActivity : AppCompatActivity() {
                         Diag.log("backup", "导入 $ok: $msg")
                         if (ok) {
                             // 重建 grammar，让新关键词生效
-                            runCatching { VoiceEngine.reloadGrammar(this) }
                             invalidateCurrentPage()
                         }
                     }
@@ -3455,6 +3595,14 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val opts = mutableListOf("" to "未设置")
+
+                // 轮询下一个读屏：作为特殊动作出现，排在服务列表之前。
+                // 用户原话：「轮询服务的话，也可以在手势里面绑定，
+                //           自己想绑定哪个手势就绑定哪个手势。」
+                if (AppSettings.rotateList(this@MainActivity).isNotEmpty()) {
+                    opts.add(AppSettings.ACT_ROTATE to "🔄 轮询下一个读屏")
+                }
+
                 rows.forEach { opts.add(it.comp to it.label) }
                 pickOption(title, opts, current, onPick)
             }
@@ -3543,6 +3691,127 @@ class MainActivity : AppCompatActivity() {
     private fun openA11ySettings() {
         runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             .onFailure { toast("无法打开系统无障碍设置") }
+    }
+
+    // ---------- 系统保活跳转 ----------
+
+    /** 请求加入电池优化白名单。部分 ROM 不支持该 Action，回退到电池设置页。 */
+    
+    // ---------- 桌面快捷方式 ----------
+
+    /**
+     * 把某个服务做成桌面图标。
+     *
+     * 用户原话：
+     *   「长按图标发送到桌面……发送的桌面图标照样也是这里面的功能，
+     *     没有任何变化。比如说我发送了两个图标，一个毛毯，一个解说。
+     *     我点击哪一个就启动哪一个读屏软件。然后呢，我点击本图标呢，
+     *     就执行开启和关闭，点击另外一个图标呢，就是交换读屏软件。」
+     *
+     * 实现：用 ShortcutManager 的 requestPinShortcut，目标指向
+     * ShortcutActivity，带 EXTRA_COMP 传服务组件名。
+     * 点击图标 = 走与服务卡片完全相同的逻辑（读屏互斥 / 其他独立开关）。
+     */
+    
+    /**
+     * 快捷方式图标：用目标服务自己的图标。
+     *
+     * 用户原话：「发送到这个桌面的图标啊，不是解说的图标」
+     *
+     * 做法：从 SvcRepo.all() 里找到该组件对应的 SvcRow.icon
+     * （SvcRow 已经把应用图标加载好了），转成 Icon。
+     * 找不到就退回 App 图标。
+     */
+    private fun buildShortcutIcon(comp: String): android.graphics.drawable.Icon {
+        val norm = SvcRepo.normalize(comp)
+        val drawable = runCatching {
+            SvcRepo.all(this, userOnly = false)
+                .firstOrNull { SvcRepo.normalize(it.comp) == norm }
+                ?.icon
+        }.getOrNull()
+
+        return if (drawable != null) {
+            // 转 Bitmap 再包成 Icon —— 直接 createWithAdaptiveBitmap 在某些 ROM 上会崩
+            val w = drawable.intrinsicWidth.takeIf { it > 0 } ?: 192
+            val h = drawable.intrinsicHeight.takeIf { it > 0 } ?: 192
+            val bmp = android.graphics.Bitmap.createBitmap(
+                w, h, android.graphics.Bitmap.Config.ARGB_8888
+            )
+            val canvas = android.graphics.Canvas(bmp)
+            drawable.setBounds(0, 0, canvas.width, canvas.height)
+            drawable.draw(canvas)
+            android.graphics.drawable.Icon.createWithBitmap(bmp)
+        } else {
+            android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_launcher)
+        }
+    }
+
+private fun requestPinShortcut(comp: String, label: String) {
+        val sm = runCatching {
+            getSystemService(android.content.pm.ShortcutManager::class.java)
+        }.getOrNull()
+        if (sm == null) {
+            toast("本机不支持创建快捷方式")
+            return
+        }
+        if (!sm.isRequestPinShortcutSupported) {
+            toast("桌面不支持固定快捷方式，请手动添加到桌面")
+            return
+        }
+
+        // 指向 BroadcastReceiver 而非 Activity —— 零窗口、零动画、不闪屏
+        val intent = Intent(this, ShortcutReceiver::class.java).apply {
+            action = ShortcutReceiver.ACTION_TOGGLE
+            putExtra(ShortcutReceiver.EXTRA_COMP, comp)
+            putExtra(ShortcutReceiver.EXTRA_LABEL, label)
+        }
+
+        val info = android.content.pm.ShortcutInfo.Builder(
+            this,
+            "svc_" + comp.hashCode().toString(16)
+        )
+            .setShortLabel(label.take(8))
+            .setLongLabel(label)
+            .setIcon(buildShortcutIcon(comp))
+            .setIntent(intent)
+            .build()
+
+        val ok = runCatching { sm.requestPinShortcut(info, null) }.getOrDefault(false)
+        toast(if (ok) "已发送到桌面：$label" else "创建失败，请手动添加")
+        Diag.log("shortcut", "request comp=$comp ok=$ok")
+    }
+
+private fun openBatteryOptimization() {
+        val ok = runCatching {
+            val i = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+            i.data = android.net.Uri.parse("package:$packageName")
+            startActivity(i)
+            true
+        }.getOrDefault(false)
+        if (!ok) {
+            val ok2 = runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                true
+            }.getOrDefault(false)
+            if (!ok2) openAppDetail()
+        }
+        Diag.log("keep", "openBatteryOptimization direct=$ok")
+    }
+
+    /** 打开本应用的系统详情页（里面能找到自启动、后台限制等所有开关）。 */
+    private fun openAppDetail() {
+        val ok = runCatching {
+            val i = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+            i.data = android.net.Uri.parse("package:$packageName")
+            startActivity(i)
+            true
+        }.getOrDefault(false)
+        if (!ok) {
+            runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
+            }
+        }
+        Diag.log("keep", "openAppDetail ok=$ok")
     }
 
     private fun requestIgnoreBattery() {

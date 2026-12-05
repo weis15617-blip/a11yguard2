@@ -683,6 +683,8 @@ object AppSettings {
     ).joinToString("\n") { it.first + "|" + it.second }
 
     const val ACT_NONE = "none"
+    /** 轮询切换到下一个读屏 */
+    const val ACT_ROTATE = "act:rotate"
     const val ACT_MASTER = "master"
 
     /** 切换（取反）：开着就关、关着就开。 */
@@ -1035,7 +1037,7 @@ object AppSettings {
     fun backTapOn(ctx: Context): Boolean = p(ctx).getBoolean("backtap_on", false)
 
     /** 触发次数：2 或 3。 */
-    fun backTapCount(ctx: Context): Int = p(ctx).getInt("backtap_count", 2).coerceIn(2, 3)
+    fun backTapCount(ctx: Context): Int = p(ctx).getInt("backtap_count", 2).coerceIn(2, 10)
 
     // ══════════ 敲击节奏（两下之间最多隔多久）══════════
     //
@@ -1072,6 +1074,38 @@ object AppSettings {
             }
         }
         return best
+    }
+
+    // ══════════ 唤醒词灵敏度 ══════════
+    //
+    // 用户反馈"误触率太高"。
+    // 阈值越低越容易识别，也越容易误触。
+    //
+    //   0 = 严格（0.40）误触极少
+    //   1 = 标准（0.25）默认
+    //   2 = 宽松（0.12）好说但易误触
+    const val SENS_STRICT = 0
+    const val SENS_NORMAL = 1
+    const val SENS_LOOSE = 2
+
+    fun voiceSensitivity(ctx: Context): Int =
+        p(ctx).getInt("voice_sensitivity", SENS_NORMAL).coerceIn(0, 2)
+
+    fun setVoiceSensitivity(ctx: Context, level: Int) {
+        p(ctx).edit().putInt("voice_sensitivity", level.coerceIn(0, 2)).apply()
+    }
+
+    /** 阈值：严格 0.40 / 标准 0.25 / 宽松 0.12 */
+    fun kwsThreshold(ctx: Context): Float = when (voiceSensitivity(ctx)) {
+        SENS_STRICT -> 0.40f
+        SENS_LOOSE -> 0.12f
+        else -> 0.25f
+    }
+
+    fun sensitivityLabel(ctx: Context): String = when (voiceSensitivity(ctx)) {
+        SENS_STRICT -> "严格（不易误触）"
+        SENS_LOOSE -> "宽松（好识别，可能误触）"
+        else -> "标准"
     }
 
     // ══════════ 摇一摇冷却 ══════════
@@ -1198,6 +1232,59 @@ object AppSettings {
     fun backTapTarget(ctx: Context): String = p(ctx).getString("backtap_target", "").orEmpty()
 
     /**
+     * 按敲击次数取目标服务（2..10）。
+     *
+     * 兼容旧存储：
+     *   n=2 → 读旧键 backtap_target
+     *   n=3 → 读旧键 backtap_triple_target
+     *   n>=4 → 读新键 backtap_target_<n>
+     *
+     * 用户原话：
+     *   「两次绑定的服务是什么？三次绑定的服务什么？四次绑定的服务什么？
+     *     类似于这样子，默认都是空白，自己绑定。」
+     */
+    fun backTapTargetFor(ctx: Context, n: Int): String {
+        val k = n.coerceIn(2, 10)
+        return when (k) {
+            2 -> p(ctx).getString("backtap_target", "").orEmpty()
+            3 -> p(ctx).getString("backtap_triple_target", "").orEmpty()
+            else -> p(ctx).getString("backtap_target_$k", "").orEmpty()
+        }
+    }
+
+    fun setBackTapTargetFor(ctx: Context, n: Int, comp: String) {
+        val k = n.coerceIn(2, 10)
+        val key = when (k) {
+            2 -> "backtap_target"
+            3 -> "backtap_triple_target"
+            else -> "backtap_target_$k"
+        }
+        p(ctx).edit().putString(key, comp).apply()
+        Diag.log("backtap", "target[$k] = $comp")
+    }
+
+    /**
+     * 已绑定目标的最大敲击次数（2..10）。
+     *
+     * 为什么需要：v3.9.0 删掉了「敲击次数」这个全局设定后，
+     * detector 仍需要一个 needTaps 来判断「敲满几下算完成」。
+     *
+     * 推导规则：扫 2..10 找最大已配次数。
+     *   只绑了 2 次 → 2
+     *   绑了 2/3/5   → 5
+     *   全空白       → 2（兜底，触发时 handleTrigger 会报没配目标）
+     *
+     * 未敲满的情况由 BackTapLogic.flush() 超时结算处理：
+     *   配了 5 次但只敲 3 下 → flush 结算成 3 击 → 用 3 次目标。
+     */
+    fun backTapMaxTaps(ctx: Context): Int {
+        for (n in 10 downTo 2) {
+            if (backTapTargetFor(ctx, n).isNotEmpty()) return n
+        }
+        return 2
+    }
+
+    /**
      * 三击背面的目标；空 = 不响应三击（只认双击）。
      *
      * 与 [backTapCount] 的关系：backTapCount 决定「需要敲几下」，
@@ -1293,6 +1380,113 @@ object AppSettings {
         val sp = p(ctx)
         val k = if (ok) "stat_ok" else "stat_fail"
         sp.edit().putInt(k, sp.getInt(k, 0) + 1).apply()
+    }
+
+    /**
+     * 按 ToggleResult 累加统计，把「配置错误」和「加锁拒绝」排除在失败之外。
+     *
+     * 为什么：stat_fail 应该只反映「守护动作真的没成功」。
+     * 而下面两种是预期行为，算进失败会让用户以为守护不稳定：
+     *   · reason="invalid" — 关键词绑了不存在的组件（是配置问题，不是运行失败）
+     *   · reason="locked"  — 用户主动加锁禁止关闭（这是我们自己的策略生效）
+     */
+    fun bumpToggleStat(ctx: Context, res: ToggleResult) {
+        // route 是稳定的标识（ToggleRouter 明确返回 invalid/locked/none）；
+        // reason 是给人看的整句，不能用来判断。
+        val skip = res.route == "invalid" || res.route == "locked"
+        when {
+            res.ok -> bumpStat(ctx, true)
+            skip -> {
+                // 预期内的「不执行」：配置写错 / 用户加锁。
+                // 不计入失败，否则用户会以为守护不稳定。
+            }
+            else -> bumpStat(ctx, false)
+        }
+    }
+
+    // ---------- 服务列表「其他辅助功能」折叠状态 ----------
+
+    /** 「其他辅助功能」分组是否展开。默认折叠 —— 用户只关心读屏。 */
+    fun othersExpanded(ctx: Context): Boolean =
+        p(ctx).getBoolean("svc_others_expanded", false)
+
+    fun setOthersExpanded(ctx: Context, v: Boolean) {
+        p(ctx).edit().putBoolean("svc_others_expanded", v).apply()
+    }
+
+    // ---------- 服务隐藏 ----------
+
+    /**
+     * 已隐藏的服务组件列表。
+     *
+     * 用户原话：
+     *   「有些服务啊是辅助服务，可以直接隐藏起来」
+     *   「在隐藏里面再加一个隐藏这个折叠，打开隐藏也可以开启或者关闭一些服务」
+     *
+     * 用途：把用不到的辅助服务（如 GKD 伴生、AI 写作）从主列表移走，
+     * 但保留在「已隐藏」折叠区里，展开后仍可开关。
+     */
+    fun hiddenSvcList(ctx: Context): List<String> {
+        val raw = p(ctx).getString("hidden_svcs", "") ?: ""
+        return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    fun setHiddenSvcList(ctx: Context, list: List<String>) {
+        p(ctx).edit()
+            .putString("hidden_svcs", list.joinToString("\n"))
+            .apply()
+        Diag.log("hidden", "list=${list.size}：${list.joinToString(",")}")
+    }
+
+    fun isHiddenSvc(ctx: Context, comp: String): Boolean =
+        hiddenSvcList(ctx).any { SvcRepo.normalize(it) == SvcRepo.normalize(comp) }
+
+    fun toggleHiddenSvc(ctx: Context, comp: String) {
+        val cur = hiddenSvcList(ctx).toMutableList()
+        val norm = SvcRepo.normalize(comp)
+        val exists = cur.any { SvcRepo.normalize(it) == norm }
+        if (exists) cur.removeAll { SvcRepo.normalize(it) == norm }
+        else cur.add(comp)
+        setHiddenSvcList(ctx, cur)
+    }
+
+    /** 「已隐藏」分组是否展开。默认折叠。 */
+    fun hiddenExpanded(ctx: Context): Boolean =
+        p(ctx).getBoolean("svc_hidden_expanded", false)
+
+    fun setHiddenExpanded(ctx: Context, v: Boolean) {
+        p(ctx).edit().putBoolean("svc_hidden_expanded", v).apply()
+    }
+
+    // ---------- 读屏轮询 ----------
+
+    /**
+     * 轮询列表：用户勾选要参与轮换的读屏组件（按顺序）。
+     *
+     * 用户原话：
+     *   「我觉得这个轮询服务啊，应该有一个列表，自己可以勾选哪些服务
+     *     作为轮询服务，这样子还是挺合理的。」
+     *
+     * 存成多行文本，一行一个组件名（如 com.android.tback/...）。
+     */
+    fun rotateList(ctx: Context): List<String> {
+        val raw = p(ctx).getString("rotate_readers", "") ?: ""
+        return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    fun setRotateList(ctx: Context, list: List<String>) {
+        p(ctx).edit()
+            .putString("rotate_readers", list.joinToString("\n"))
+            .apply()
+        Diag.log("rotate", "list=${list.size} 个：${list.joinToString(",")}")
+    }
+
+    /** 轮询上次停在哪（用于算出「下一个」）。 */
+    fun rotateLast(ctx: Context): String =
+        p(ctx).getString("rotate_last", "") ?: ""
+
+    fun setRotateLast(ctx: Context, comp: String) {
+        p(ctx).edit().putString("rotate_last", comp).apply()
     }
 
     /** 累加某个统计项（内部用，键名集中在这里，避免各处手写字符串） */

@@ -88,6 +88,15 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
+        <!-- 桌面快捷方式入口：BroadcastReceiver，不创建窗口，零闪烁 -->
+        <receiver
+            android:name=".ShortcutReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.merin.a11yguard2.SHORTCUT_TOGGLE" />
+            </intent-filter>
+        </receiver>
+
 
         
         <!--
@@ -99,21 +108,7 @@
           注意：不能"接管"小布或 Google 助手，Android 没有这个 API。
           但注册成辅助应用后，用户原来的唤起手势就能打开本页。
         -->
-        <activity
-            android:name=".VoiceActivity"
-            android:exported="true"
-            android:excludeFromRecents="true"
-            android:label="语音控制"
-            android:theme="@style/Theme.Material3.Dark.NoActionBar">
-            <intent-filter>
-                <action android:name="android.intent.action.ASSIST" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VOICE_COMMAND" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-        </activity>
+
 
         <activity
             android:name=".MainActivity"

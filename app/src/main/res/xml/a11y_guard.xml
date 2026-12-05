@@ -1,8 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  守护服务的无障碍配置。
+
+  ══════════════════════════════════════════════════════════════
+  2026-11-30 补充能力（语音动作需要）
+  ══════════════════════════════════════════════════════════════
+
+  原来只声明 canRetrieveWindowContent，缺 canPerformGestures。
+  后果：语音、的「点发送」「点确定」「翻页」「勾选」全部静默失效
+  （dispatchGesture 返回 false，看不到任何报错）。
+
+  现在补上：
+    canPerformGestures      手势点击/滚动（点文字、翻页必需）
+    flagRetrieveInteractiveWindows  能读所有窗口（不只是活动窗口）
+    flagIncludeNotImportantViews    能读到无障碍树里标记为不重要的节点
+-->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewFocused|typeViewTextChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews|flagRequestFilterKeyEvents"
+    android:canPerformGestures="true"
+    android:canRequestFilterKeyEvents="true"
     android:canRetrieveWindowContent="true"
     android:description="@string/guard_desc"
     android:label="@string/guard_label"

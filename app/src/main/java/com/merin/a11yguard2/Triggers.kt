@@ -136,7 +136,7 @@ object Triggers {
         Diag.log(source, "ensure 需要拉起: $target")
         Thread {
             val res = ToggleRouter.toggle(ctx, target, true)
-            AppSettings.bumpStat(ctx, res.ok)
+            AppSettings.bumpToggleStat(ctx, res)
             Diag.log(source, "ensure ${res.logLine()}")
             // 同上：ensure 是锁屏/解锁这类周期性动作，不该额外震。
             // 用户正在听书时被震一下反而打断。
@@ -165,7 +165,7 @@ object Triggers {
         Diag.log(source, "off 需要关闭: $target")
         Thread {
             val res = ToggleRouter.toggle(ctx, target, false)
-            AppSettings.bumpStat(ctx, res.ok)
+            AppSettings.bumpToggleStat(ctx, res)
             Diag.log(source, "off ${res.logLine()}")
         }.start()
     }
@@ -179,7 +179,7 @@ object Triggers {
         val want = !SvcRepo.isEnabled(ctx, comp)
         Thread {
             val res = ToggleRouter.toggle(ctx, comp, want)
-            AppSettings.bumpStat(ctx, res.ok)
+            AppSettings.bumpToggleStat(ctx, res)
             Diag.log(source, "want=$want ${res.logLine()}")
             // 注意：这里**不震**。
             //
@@ -188,6 +188,129 @@ object Triggers {
             // 震动统一由手势层负责，执行层静默。
         }.start()
     }
+
+    /**
+     * 读屏软件互切：开这个、关那个。
+     *
+     * 为什么只有读屏互切：
+     *   盲人用户同时只需要一个读屏在工作。两个一起开会互相抢焦点、
+     *   重复播报，完全没法用。所以点「天坦」= 关解说、开天坦。
+     *
+     *   其他辅助功能（剪贴板、自动化工具）没有这个约束，可以并存，
+     *   所以走普通开关逻辑，不能互切。
+     *
+     * 用户原话：
+     *   「这种开这个关那个互换服务，只是在这个盲人使用的无障碍读屏软件中
+     *     有这个效果，其他的辅助功能就不需要这个效果了，那样就是多此一举。」
+     */
+    fun switchReader(ctx: Context, target: String, source: String) {
+        if (target.isEmpty()) return
+        Thread {
+            val normTarget = SvcRepo.normalize(target)
+            val allReaders = SvcRepo.all(ctx)
+                .filter { it.enabled && AssistantBridge.isScreenReader(it.pkg) }
+                .map { SvcRepo.normalize(it.comp) }
+                .filter { it != normTarget }
+
+            val targetLabel = SvcRepo.labelOf(ctx, target)
+            Diag.log(source, "switchReader target=$normTarget 需关闭 ${allReaders.size} 个其他读屏")
+
+            // ① 先开目标。开不起来就中止 —— 不能把用户唯一的读屏关掉。
+            val openRes = ToggleRouter.toggle(ctx, target, true)
+            AppSettings.bumpToggleStat(ctx, openRes)
+            Diag.log(source, "switchReader open ${openRes.logLine()}")
+            if (!openRes.ok) {
+                Diag.log(source, "switchReader abort：目标未开启，保留现有读屏")
+                return@Thread
+            }
+
+            // ② 再关其他读屏
+            var closed = 0
+            for (other in allReaders) {
+                val r = ToggleRouter.toggle(ctx, other, false)
+                AppSettings.bumpToggleStat(ctx, r)
+                if (r.ok) closed++
+                Diag.log(source, "switchReader close $other ${r.logLine()}")
+            }
+            Diag.log(source, "switchReader done：$targetLabel 已开启，关闭 $closed 个")
+        }.start()
+    }
+
+    /**
+     * 读屏轮询：切到列表里的下一个。
+     *
+     * 用户原话：
+     *   「轮询不就是肯定是一个一个服务的切换吗？切换到下一个服务，
+     *     切换到下一个服务，就这样的。」
+     *
+     * 逻辑：
+     *   ① 找出列表里当前正开着的那个（作为"当前项"）
+     *   ② 取它的下一个（到末尾回卷）
+     *   ③ 关当前、开下一个（互斥）
+     *
+     * 如果一个都没开，就开列表第一个。
+     */
+    fun rotateReader(ctx: Context, source: String) {
+        val list = AppSettings.rotateList(ctx).map { SvcRepo.normalize(it) }
+        if (list.isEmpty()) {
+            Diag.log(source, "rotate skip：轮询列表为空")
+            return
+        }
+        Thread {
+            // 当前开着的是哪个
+            val enabledSet = SvcRepo.all(ctx)
+                .filter { it.enabled }
+                .map { SvcRepo.normalize(it.comp) }
+                .toSet()
+
+            val current = list.firstOrNull { it in enabledSet }
+                ?: AppSettings.rotateLast(ctx).takeIf { it.isNotEmpty() }?.let { SvcRepo.normalize(it) }
+
+            val nextIdx = when {
+                current == null -> 0
+                else -> {
+                    val i = list.indexOf(current)
+                    if (i < 0) 0 else (i + 1) % list.size
+                }
+            }
+            val next = list[nextIdx]
+            val nextLabel = SvcRepo.labelOf(ctx, next)
+
+            Diag.log(source, "rotate current=$current next=$next ($nextLabel) idx=$nextIdx/${list.size}")
+
+            // 开下一个
+            val openRes = ToggleRouter.toggle(ctx, next, true)
+            AppSettings.bumpToggleStat(ctx, openRes)
+            if (!openRes.ok) {
+                // 开不起来就保留现状，别把用户唯一的读屏关了
+                Diag.log(source, "rotate abort：$next 开启失败，保留现状")
+                return@Thread
+            }
+
+            // 关列表里其他开着的
+            for (other in list) {
+                if (other == next) continue
+                if (other !in enabledSet) continue
+                val r = ToggleRouter.toggle(ctx, other, false)
+                AppSettings.bumpToggleStat(ctx, r)
+                Diag.log(source, "rotate close $other ok=${r.ok}")
+            }
+
+            // 也关掉列表外的读屏（保证同时只有一个读屏）
+            for (other in SvcRepo.all(ctx).filter { it.enabled && AssistantBridge.isScreenReader(it.pkg) }) {
+                val norm = SvcRepo.normalize(other.comp)
+                if (norm == next || norm in list) continue
+                val r = ToggleRouter.toggle(ctx, norm, false)
+                AppSettings.bumpToggleStat(ctx, r)
+                Diag.log(source, "rotate close 列表外 $norm ok=${r.ok}")
+            }
+
+            AppSettings.setRotateLast(ctx, next)
+            Diag.log(source, "rotate done -> $nextLabel")
+        }.start()
+    }
+
+
 
     /**
      * lock_action / unlock_action / volup_target / voldown_target 的统一执行入口。
@@ -206,26 +329,6 @@ object Triggers {
      * 反应」。所以这里把裸组件名当成 toggle:<component> 同样处理。
      */
     fun runAction(ctx: Context, action: String, source: String) {
-        // ══ 手势唤醒语音 ══
-        //
-        // 用户设置了「手势启动」时，该手势会先唤醒识别 15 秒，
-        // 期间说关键词即可；15 秒后自动关（持续聆听没开时）。
-        runCatching {
-            val g = AppSettings.voiceGesture(ctx)
-            if (g.isNotEmpty() && g == source) {
-                Thread {
-                    runCatching {
-                        VoiceEngine.start(ctx)
-                        Thread.sleep(15_000)
-                        if (!AppSettings.voiceAlwaysListen(ctx)) {
-                            VoiceEngine.stop()
-                            Diag.log("voice", "15 秒到，语音已关闭")
-                        }
-                    }
-                }.start()
-                return
-            }
-        }
 
 
         val a = action.trim()
@@ -251,6 +354,10 @@ object Triggers {
 
 
             a.isEmpty() || a == AppSettings.ACT_NONE -> Unit
+
+
+
+            a == AppSettings.ACT_ROTATE -> rotateReader(ctx, source)
             a == AppSettings.ACT_MASTER -> {
                 if (!SvcRepo.isEnabled(ctx, GuardA11yService.COMP)) {
                     toggleComp(ctx, GuardA11yService.COMP, source)
@@ -281,4 +388,21 @@ object Triggers {
             else -> Diag.log(source, "unknown action: $a")
         }
     }
+
+    /** 屏幕关闭：执行「锁屏动作」配置。 */
+    fun onScreenOff(ctx: Context) {
+        runCatching {
+            val a = AppSettings.lockAction(ctx)
+            if (a.isNotEmpty()) runAction(ctx, a, "screen-off")
+        }
+    }
+
+    /** 屏幕亮起：执行「解锁动作」配置。 */
+    fun onScreenOn(ctx: Context) {
+        runCatching {
+            val a = AppSettings.unlockAction(ctx)
+            if (a.isNotEmpty()) runAction(ctx, a, "screen-on")
+        }
+    }
+
 }
