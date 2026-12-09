@@ -1209,6 +1209,70 @@ class TapAgentService : AccessibilityService() {
     private fun sameComp(target: String): Boolean =
         SvcRepo.normalize(target) == SvcRepo.normalize(COMP)
 
+    /**
+     * 当前是否处于多窗口 / 小窗 / 分屏状态。
+     *
+     * 判据（任一成立即认为是多窗口）：
+     *   ① windows 里有 ≥2 个属于不同应用且都可见的窗口
+     *   ② 有窗口的边界明显小于屏幕（小窗特征）
+     *
+     * 为什么不用 Activity.isInMultiWindowMode：
+     *   那是 Activity 的方法，我们只能拿到其他应用的无障碍事件，
+     *   拿不到它们的 Activity 实例。AccessibilityService.windows 是
+     *   唯一能跨应用判断的方式。
+     */
+    fun isInMultiWindow(): Boolean = runCatching {
+        val ws = windows ?: return@runCatching false
+        if (ws.size < 2) return@runCatching false
+
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+
+        // 收集可见窗口的信息
+        val visible = ws.mapNotNull { w ->
+            if (!w.isActive) return@mapNotNull null
+            val root = w.root ?: return@mapNotNull null
+            val rect = android.graphics.Rect()
+            root.getBoundsInScreen(rect)
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg.isEmpty() || rect.isEmpty) return@mapNotNull null
+            Triple(pkg, rect, w)
+        }
+
+        if (visible.size < 2) return@runCatching false
+
+        // ① 不同包名的可见窗口 ≥2 → 多窗口
+        val distinctPkgs = visible.map { it.first }.distinct()
+        if (distinctPkgs.size >= 2) {
+            // 排除「输入法 + 应用」这种正常情况
+            val imePkgs = visible.map { it.first }.filter { p ->
+                p.contains("inputmethod") || p.contains("ime") ||
+                    p.contains("input.oppo") || p.contains("doubaoime")
+            }.toSet()
+            val appPkgs = distinctPkgs.filter { it !in imePkgs }
+            if (appPkgs.size >= 2) {
+                Diag.log("appbind", "多窗口判定：可见应用窗口 " + appPkgs.joinToString(","))
+                return@runCatching true
+            }
+        }
+
+        // ② 有窗口明显小于屏幕（小窗）→ 也算
+        val hasSmallWindow = visible.any { (_, r, _) ->
+            val wRatio = r.width().toFloat() / screenW
+            val hRatio = r.height().toFloat() / screenH
+            // 宽或高任一项小于 85% 且不是输入法区域
+            (wRatio < 0.85f || hRatio < 0.85f) &&
+                r.height() > screenH * 0.15f   // 排除输入法条这种很矮的
+        }
+        if (hasSmallWindow) {
+            Diag.log("appbind", "小窗判定：检测到非全屏窗口")
+            return@runCatching true
+        }
+
+        false
+    }.getOrDefault(false)
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
@@ -1236,40 +1300,42 @@ class TapAgentService : AccessibilityService() {
         val evtType = event.eventType
         val evtText = event.text?.joinToString("|")?.take(40).orEmpty()
 
-        // ── 前台变化 → 决定要不要轮询（纯内存判断，很快）──
-        if (evtPkg.isNotEmpty()) {
-            val pkgs = AppSettings.assistantPkgs(this)
-            val isAssistant = pkgs.any { evtPkg == it || evtPkg.startsWith(it + ".") }
-
-            if (isAssistant) {
-                foregroundPkg = evtPkg
-                lastAssistantEventAt = System.currentTimeMillis()
-            }
-        }
-
-        // ── 应用屏蔽：当前应用在屏蔽列表里 → 停识别 ──
+        // ── 前台变化 → 决定要不要轮询 ──
         //
-        // 用户想法："勾选微信，在微信里语音识别的麦克风就自动关闭。"
+        // 注意：这段也**不在主线程做**。AppSettings.assistantPkgs() 命中缓存时
+        // 是纯内存，但缓存过期（60 秒）时要走 AssistantBridge.discoverAssistantPkgs()
+        // 扫全机包名（几十次 PackageManager IPC）。
+        // 原来这里对**每一个事件**都调用（不只是窗口切换），
+        // 一旦赶在扫包那一拍上，主线程就被拖住 → ANR。
         //
-        // 只在窗口状态真正变化时才检查（TYPE_WINDOW_STATE_CHANGED），
-        // 避免每个事件都做字符串匹配。
+        // 现在统一交给事件线程（见 postForegroundChanged）。
         if (evtType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             lastAppPkg = evtPkg
 
-            // ══ 按应用自动切换读屏（2026-12-09）══
+            // ══ 按应用自动切换读屏 + 静默应用（2026-12-09 稳定性体检 P0-1）══
             //
             // 用户原话：「打开微信自动切到某个读屏，打开读书自动切到另一个」
             //
-            // 这里只做「记录包名 + 丢后台线程」，
-            // 真正的切换在 AppReaderBinding 内部另起线程 ——
-            // 因为 onAccessibilityEvent 在主线程，切换要 1-3 秒，
-            // 在这里同步执行必然 ANR（本文件 L1200 的注释就是踩过这个坑）。
+            // 这一段原来在**无障碍主线程**同步执行，注释里写着
+            // 「读 SharedPreferences 判断有无绑定（纯内存，快）」——
+            // 但实际不是：
+            //   · AppSettings.assistantPkgs()  缓存过期时要扫包（PackageManager IPC）
+            //   · AppReaderBinding.onForegroundApp() 要读绑定表、算桌面包名
+            //     （resolveActivity = IPC），修复前还会调 SvcRepo.all()
+            //     两次（78 次 IPC + 44 次图标解码）
+            //   · SilenceApps.onForegroundApp() 读静默表
+            // 主线程每秒几十个窗口事件 → 必然 "Input dispatching timed out" → ANR。
             //
-            // AppReaderBinding.onForegroundApp 内部：
-            //   · 读 SharedPreferences 判断有无绑定（纯内存，快）
-            //   · 有绑定时才起线程做实际切换
-            //   · 带 6 秒防抖 + 并发保护
-            runCatching { AppReaderBinding.onForegroundApp(this, evtPkg) }
+            // 现在：主线程只做两件无需 IPC 的事 —— 记下包名、取多窗口标志
+            // （isInMultiWindow 是框架本地 getter），其余全部 post 到事件线程。
+            //
+            // 顺序有保证：事件线程是单线程 FIFO，
+            // 防抖依赖的 lastPkg/lastAt 仍然按事件到达顺序更新。
+            val inMultiWindow = runCatching { isInMultiWindow() }.getOrDefault(false)
+
+            // 记录前台包名（供 daemon 在进程被杀后判断是否该恢复读屏）
+            // 用内存变量交给后台线程写，主线程不碰 prefs。
+            postForegroundChanged(evtPkg, inMultiWindow)
         }
 
         // ── 弹窗自动确认（事件驱动，最可靠）──
@@ -1333,6 +1399,97 @@ class TapAgentService : AccessibilityService() {
             runCatching { processEventOnBg(evtPkg) }
                 .onFailure { Diag.log("assist", "后台处理异常: ${it.message}") }
         }
+    }
+
+    /**
+     * 前台应用变化 → 丢后台线程做「按应用切换读屏」和「静默应用」。
+     *
+     * ══ 为什么必须异步（2026-12-09 稳定性体检 P0-1）══
+     *
+     * 这两个函数都不是"纯内存"：
+     *   · AppReaderBinding.onForegroundApp → currentReader() 在修复前调
+     *     SvcRepo.all()（installed + queried 两路 IPC + 44 次 loadIcon
+     *     PNG 解码），而且一次事件里调两次。
+     *   · AssistantBridge/SilenceApps 要读多份 SharedPreferences。
+     *   · launcherPkg() 要 resolveActivity（IPC）。
+     *
+     * 而 onAccessibilityEvent 在无障碍主线程上，窗口事件每秒几十个。
+     * 主线程被拖住 → 输入事件排队 → "Input dispatching timed out (Waited 5000ms)"。
+     * 历史 ANR 记录见本文件 L1286-1295。
+     *
+     * 事件线程是单线程 FIFO，所以：
+     *   · 顺序仍按事件到达顺序（防抖逻辑依赖顺序）
+     *   · 前一个包的处理没跑完，后一个包会排队等 —— 行为与同步时一致
+     *
+     * 失败时只记日志，绝不让异常冒到主线程。
+     */
+    private fun postForegroundChanged(pkg: String, inMultiWindow: Boolean) {
+        val h = eventHandler
+        if (h == null) {
+            // 事件线程还没起来（onServiceConnected 之前）→ 退化为主线程直调。
+            // 这种窗口极窄（服务刚连上），且此时事件量很小。
+            runCatching { handleForegroundChanged(pkg, inMultiWindow) }
+                .onFailure { Diag.log("appbind", "前台处理异常(同步兜底): ${it.message}") }
+            return
+        }
+        h.post {
+            if (!isServiceAlive) return@post
+            runCatching { handleForegroundChanged(pkg, inMultiWindow) }
+                .onFailure { Diag.log("appbind", "前台处理异常: ${it.message}") }
+        }
+    }
+
+    /**
+     * 前台变化后的实际处理（**只在事件线程或服务未连接时的主线程兜底里跑**）。
+     *
+     * ══ 静默优先于切换（2026-12-09 稳定性体检 P0-3）══
+     *
+     * 原实现是两个都调：
+     *   AppReaderBinding.onForegroundApp(pkg)   → 可能会切读屏
+     *   SilenceApps.onForegroundApp(pkg)        → 可能会关全部读屏
+     *
+     * 用户原话：「选中的软件只要打开了，这个读屏软件全部关闭，
+     *            因为有的银行什么它检测」
+     *
+     * 语义上静默优先。但两者并发跑会打架：
+     *   · 切换线程正在 toggle(target, true)，静默线程同时 toggle(全部, false)
+     *     → 目标刚开就被关，或者关完又被开
+     *   · 静默保存的「待恢复列表」可能包含一个刚被切走的读屏
+     *     → 离开时恢复出一个用户其实不想要的服务
+     *
+     * 现在显式互斥：静默列表里的应用**完全跳过切换**。
+     */
+    private fun handleForegroundChanged(pkg: String, inMultiWindow: Boolean) {
+        // ① 助手包判定（供轮询开关用）
+        val pkgs = AppSettings.assistantPkgs(this)
+        if (pkgs.any { pkg == it || pkg.startsWith(it + ".") }) {
+            foregroundPkg = pkg
+            lastAssistantEventAt = System.currentTimeMillis()
+        }
+
+        // ② 记录前台包名（供 daemon 在进程被杀后判断是否该恢复读屏）
+        runCatching {
+            SvcRepo.prefs(this).edit().putString("last_foreground_pkg", pkg).apply()
+        }
+
+        // ③ 静默应用优先：命中就只走静默，绝不参加切换
+        val silenced = runCatching { SilenceApps.isSilenceApp(this, pkg) }.getOrDefault(false)
+        if (silenced) {
+            runCatching { SilenceApps.onForegroundApp(this, pkg) }
+                .onFailure { Diag.log("silence", "静默处理异常: ${it.message}") }
+            // 静默期间把按应用切换的退出恢复计时器掐掉：
+            // 否则 5 秒后恢复计时到期，会把刚关掉的读屏又开回来。
+            runCatching { AppReaderBinding.cancelPendingRestore(this, "静默应用 " + pkg) }
+            return
+        }
+
+        // ④ 按应用切换读屏
+        runCatching { AppReaderBinding.onForegroundApp(this, pkg, inMultiWindow) }
+            .onFailure { Diag.log("appbind", "切换到绑定读屏失败: ${it.message}") }
+
+        // ⑤ 离开静默应用 → 恢复之前关掉的读屏
+        runCatching { SilenceApps.onForegroundApp(this, pkg) }
+            .onFailure { Diag.log("silence", "离开静默恢复异常: ${it.message}") }
     }
 
     /** 后台线程里执行的实际处理。 */
@@ -2157,7 +2314,9 @@ object SelfHeal {
             if (AppSettings.assistantBridgeOn(ctx)) {
                 add(TapAgentService.COMP)
             }
-            addAll(locked)
+            // 读屏唯一性（2026-12-09）：其他读屏在跑时不把加锁读屏拉回来，
+            // 否则用户刚切走、守护几秒后又开回来 → 两个读屏并存。
+            addAll(locked.filter { ReaderGate.soleGuardOk(ctx, it) })
         }.map { SvcRepo.normalize(it) }.distinct()
 
         // ══ 只按 settings 字符串判断，不看绑定状态 ══

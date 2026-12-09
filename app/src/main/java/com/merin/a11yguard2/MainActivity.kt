@@ -288,6 +288,18 @@ class MainActivity : AppCompatActivity() {
      */
     private val rowRefreshers = LinkedHashMap<String, () -> Unit>()
 
+    /** 服务页卡片原地刷新注册表：comp -> (最新行数据 -> 更新卡片开关状态)。 */
+    private val svcCardRefreshers = LinkedHashMap<String, (SvcRow) -> Unit>()
+
+    /** 服务页当前实际渲染的卡片组件集合（局部刷新判定用）。 */
+    private var svcRenderedComps: Set<String> = emptySet()
+
+    /** 服务页渲染时的「其他辅助功能」折叠状态。 */
+    private var svcRenderedFold = false
+
+    /** 本次渲染 svcList 的实例：局部刷新只在同一个实例上生效。 */
+    private var svcRenderedList: LinearLayout? = null
+
     /** 清空注册表（页面重建时调用，避免累积已销毁的 View 引用）。 */
     private fun clearRowRefreshers() = rowRefreshers.clear()
 
@@ -306,7 +318,10 @@ class MainActivity : AppCompatActivity() {
             val sig = stateSignature()
             if (sig != lastStateSignature) {
                 lastStateSignature = sig
-                invalidateCurrentPage()
+                // 服务页：局部刷新卡片状态，不整页重建
+                // （用户反馈：切换/开关服务时整个屏幕闪，应像设置页一样局部刷）
+                if (current == 1) fillServices()
+                else invalidateCurrentPage()
             }
             // 3000ms：原来是 1200ms，实测会频繁触发整页重建，
             // 导致 GPU 纹理（EGL mtrack）堆积到 26 MB。
@@ -356,6 +371,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 设置页内部的一个开关改完后刷新本页。
+     *
+     * 为什么不在原地重建整页：正文里说得很清楚 —— 设置页有几十个控件，
+     * 逐个更新需要为每个控件维护引用，容易漏。这里重建是唯一能保证一致的
+     * 做法，但必须带上滚动位置（invalidateCurrentPage 已经做了）。
+     *
+     * 唯一要小心的是「不能把自己正在响应的那个开关拆掉」：
+     * 这个回调是从 Switch 的 OnCheckedChangeListener 里发起的，
+     * 直接同步重建会在回调栈里把宿主 View 从树上摘掉。
+     * 所以统一 post 到下一帧。
+     */
+    private fun refreshSettingsUi() {
+        if (current != 3) return
+        // 不走 invalidateCurrentPage 的节流：见 rebuildCurrentPage 的注释
+        window.decorView.post { if (current == 3) rebuildCurrentPage() }
+    }
+
+    /**
      * 重建当前页的全部 View。
      *
      * 为什么直接重建而不是逐个刷新控件：设置页有几十个开关与选择行，
@@ -375,6 +408,21 @@ class MainActivity : AppCompatActivity() {
         if (nowMs - lastRebuildAt < 2000L) {
             return
         }
+        rebuildCurrentPage()
+    }
+
+    /**
+     * 真正执行重建，不做节流。
+     *
+     * 为什么要把节流和重建拆开：设置页的开关是「用户主动点」的，
+     * 开关下面常常挂着随开关出现/消失的子项（退出恢复延时、绑定列表…）。
+     * 如果这次重建被 2 秒节流吞掉，用户点开开关却看不到子项，
+     * 只能再点一次或退出重进 —— 那正是用户抱怨的「刷新机制不行」。
+     *
+     * 定时轮询那条路径仍然走节流版，避免 GPU 纹理堆积。
+     */
+    private fun rebuildCurrentPage() {
+        val nowMs = System.currentTimeMillis()
         lastRebuildAt = nowMs
 
         // 保护：如果用户正在跟某个输入框/对话框交互，不要重建（会打断输入与读屏焦点）
@@ -429,9 +477,15 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         isResumed = true
         if (::summary.isInitialized) refreshState()
-        // 从系统无障碍设置返回时，服务状态很可能已变 —— 立刻重建一次当前页
+        // 从系统无障碍设置返回时，服务状态很可能已变 —— 立刻刷新当前页。
+        // 服务页走 fillServices() 局部刷新（用户反馈：返回后整页重建会全屏闪），
+        // 其他页维持整页重建（首页/设置页由 refreshState/rowRefreshers 兜底）。
         lastStateSignature = stateSignature()
-        invalidateCurrentPage()
+        if (current == 1) {
+            if (::svcList.isInitialized) fillServices()
+        } else {
+            invalidateCurrentPage()
+        }
         if (current == 2) {
             BackTapRuntime.acquire(this, BackTapRuntime.OWNER_TEST)
             bindBackTapTest()
@@ -541,6 +595,10 @@ class MainActivity : AppCompatActivity() {
         // 而不是"上次打开时缓存的旧值"。
         if (current != i) pages[i] = null
         val isSamePage = (current == i)
+        // 进服务页时强制重扫一次：系统的无障碍服务列表偶尔不全，
+        // 而 SvcRepo 缓存 30 秒 —— 用户「退出重进就好」正是缓存被清的效果。
+        // 这里主动作废，等价于用户手动重进，但只发生一次、只在真正切页时。
+        if (i == 1 && !isSamePage) SvcRepo.invalidateAll()
         val savedScroll2 = if (isSamePage) currentPageScrollY() else 0
         current = i
         val page = pages[i] ?: buildPage(i).also { pages[i] = it }
@@ -949,7 +1007,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 网格：每个服务 = 一个圆形按钮（图标即开关，外圈表示状态），名称在圆下单独一行。 */
-    private fun addServiceGrid(container: LinearLayout, rows: List<SvcRow>, circleDp: Float) {
+    private fun addServiceGrid(
+        container: LinearLayout,
+        rows: List<SvcRow>,
+        circleDp: Float,
+        track: Boolean = false
+    ) {
         if (rows.isEmpty()) return
         val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
         val perRow = if (widthDp >= circleDp * 3 + 48f) 3 else 2
@@ -969,10 +1032,22 @@ class MainActivity : AppCompatActivity() {
                 appIcon = r.icon
                 on = r.enabled
                 locked = AppSettings.isLocked(this@MainActivity, r.comp)
+                if (track) {
+                    // 局部刷新注册：数据回来时直接更新状态，不重建列表
+                    svcCardRefreshers[r.comp] = { row ->
+                        on = row.enabled
+                        locked = AppSettings.isLocked(this@MainActivity, row.comp)
+                    }
+                }
                 onToggle = {
+                    // 点击时读实时状态：卡片可能被原地刷新过，
+                    // 构建时捕获的 r.enabled 已过期（会把「关」误判成「开」）
+                    val on = runCatching {
+                        SvcRepo.isEnabled(this@MainActivity, r.comp)
+                    }.getOrDefault(r.enabled)
                     if (AssistantBridge.isScreenReaderComp(r.comp)) {
                         // 读屏：开这个 = 关别的（互斥）
-                        if (r.enabled) {
+                        if (on) {
                             // 已开启 → 直接关闭（单选场景）
                             toggleService(r.comp, false, r.label)
                         } else {
@@ -980,7 +1055,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     } else {
                         // 其他辅助功能：独立开关，不互切
-                        toggleService(r.comp, !r.enabled, r.label)
+                        toggleService(r.comp, !on, r.label)
                     }
                 }
             }
@@ -1206,10 +1281,10 @@ class MainActivity : AppCompatActivity() {
             list.removeAll { it == pkg }
         }
         prefs.edit().putString("pinned_pkgs", LegacyCodec.join(list)).apply()
-        // 缓存命中时是 O(1)；未命中时这一行会慢，但置顶是低频操作
-        val label = runCatching {
-            SvcRepo.all(this).firstOrNull { it.pkg == pkg }?.label
-        }.getOrNull() ?: pkg
+        // 2026-12-09 稳定性体检：这里原来调 SvcRepo.all()，注释还写着「未命中时会慢，
+        // 但置顶是低频操作」——低频不等于可以让 UI 线程卡 1 秒以上。
+        // 改成只读缓存：服务页刚加载过必定命中；真没命中就退回包名，不值得为此全扫。
+        val label = SvcRepo.peek(this)?.firstOrNull { it.pkg == pkg }?.label ?: pkg
         Toast.makeText(this, if (pin) "已置顶：$label" else "已取消置顶：$label", Toast.LENGTH_SHORT).show()
         Diag.log("pin", "target=$pkg pinned=$pin list=${LegacyCodec.join(list)}")
         refreshState()
@@ -1231,6 +1306,17 @@ class MainActivity : AppCompatActivity() {
         head.addView(pill("刷新") { fillServices() })
         ll.addView(head, wrap().apply { topMargin = dp(8) })
 
+        // ══ 服务列表提前（2026-12-09 用户要求）══
+        //
+        // 用户原话：「读屏的那是一个服务，我这几天没有置顶，应该把它放在设置的
+        //   第二个上面，把那些设置的功能放到下面去。」
+        //
+        // 服务列表是盲人每天操作的高频区，原来被一堆设置开关压在页面底部，
+        // 每次要滚很久。现在紧跟计数行，打开页就能摸到。
+        svcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        ll.addView(svcList)
+        fillServices()
+
         val onlyUser = MaterialSwitch(this).apply {
             text = "仅显示用户安装的应用"
             textSize = 14f
@@ -1246,137 +1332,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         ll.addView(cardWrap(onlyUser), wrap().apply { topMargin = dp(6) })
-
-        // ── 读屏轮询 ──
-        ll.addView(sectionTitle("读屏轮询"))
-
-        // 点击 = 勾选轮询列表；长按 = 绑定到某个手势
-        val rotateRow = selectorRow("轮询服务", rotateSummary()) {
-            showRotatePicker()
-        }
-        rotateRow.isLongClickable = true
-        rotateRow.setOnLongClickListener {
-            // 长按弹菜单：绑定手势 / 发送到桌面
-            androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
-                .setTitle("轮询服务")
-                .setItems(arrayOf("绑定到手势", "发送「轮询读屏」到桌面")) { _, which ->
-                    when (which) {
-                        0 -> showRotateGesturePicker()
-                        1 -> requestPinRotateShortcut()
-                    }
-                }
-                .setNegativeButton("取消", null)
-                .show()
-            true
-        }
-        rotateRow.contentDescription = "轮询服务，${rotateSummary()}。点击选择读屏，长按绑定手势"
-        ll.addView(cardWrap(rotateRow))
-
-        // ══ 按应用自动切换读屏（2026-12-09 新增）══
-        //
-        // 用户原话：
-        //   「扫描手机上的应用，右侧有一个绑定读屏软件。比如说打开微信，
-        //     自动就切换到哪一个读屏软件，打开到读书，就自动切换」
-        //
-        // 这是盲人真实工作流：微信看消息用列表导航强的读屏，
-        // 读书用长文朗读好的读屏，浏览器用 OCR 强的读屏。
-        // 以前只能手动切，切完再打开 App。
-        ll.addView(sectionTitle("按应用切换读屏"))
-        var abBusy = false
-        val abSw = MaterialSwitch(this).apply {
-            text = "打开应用时自动切换读屏"
-            textSize = 14f
-            setTextColor(Color.parseColor(TEXT))
-            isChecked = AppReaderBinding.enabled(this@MainActivity)
-            isFocusable = true
-            setOnCheckedChangeListener { _, v ->
-                if (abBusy) return@setOnCheckedChangeListener
-                AppReaderBinding.setEnabled(this@MainActivity, v)
-                toast(if (v) "已开启，请绑定应用" else "已关闭")
-                fillServices()
-            }
-        }
-        ll.addView(cardWrap(abSw))
-
-        if (AppReaderBinding.enabled(this)) {
-            // ══ 退出恢复开关（2026-12-09）══
-            //
-            // 用户原话：「加一个开关，比如说单应用切换，是否退出，
-            //            恢复原有读屏的状态」
-            //
-            // 为什么需要这个开关：
-            //   不恢复的话，退出 QQ 后天坦还开着，用户再进别的应用又切一个，
-            //   两个读屏同时跑 —— 这是不允许的。
-            //   但有些用户就想「在哪儿都用同一个读屏」，那就关掉这个开关。
-            var reBusy = false
-            val restoreSw = MaterialSwitch(this).apply {
-                text = "退出应用时恢复原读屏"
-                textSize = 14f
-                setTextColor(Color.parseColor(TEXT))
-                isChecked = AppReaderBinding.restoreOnExit(this@MainActivity)
-                isFocusable = true
-                setOnCheckedChangeListener { _, v ->
-                    if (reBusy) return@setOnCheckedChangeListener
-                    AppReaderBinding.setRestoreOnExit(this@MainActivity, v)
-                    toast(
-                        if (v) "退出绑定应用时会切回进入前的读屏"
-                        else "退出后保持当前读屏，不再恢复"
-                    )
-                    fillServices()
-                }
-            }
-            ll.addView(cardWrap(restoreSw))
-            ll.addView(hint(
-                "开启：桌面(解说) → 进QQ(切天坦) → 退出QQ 自动切回解说。" +
-                    "\n\n关闭：退出后仍保持天坦，直到你进下一个绑定应用。" +
-                    "\n\n无论开关如何，恢复时都是「切回原读屏」而不是「关掉」——" +
-                    "绝不会出现退出后没有任何读屏的情况。"
-            ))
-
-            ll.addView(clickRow("清理退出恢复记录") {
-                AppReaderBinding.clearEnterStatePublic(this@MainActivity)
-                toast("已清理（下次进绑定应用会重新记录）")
-            })
-
-            // ══ 绑定入口不在这里（2026-12-09 调整）══
-            //
-            // 用户原话：「每个读屏绑定的肯定不一样，在那里选择太麻烦，
-            //            就按照弹窗绑定比较合理」
-            //
-            // 正确路径：服务页 → 长按某个读屏卡片 → 「绑定到应用」
-            // 这样一次操作能绑一批应用，而且是「从这个读屏出发」思考，
-            // 符合使用者心智。
-            //
-            // 这里只显示当前绑定概况 + 操作指引。
-            val boundMap = AppReaderBinding.bindings(this)
-            if (boundMap.isEmpty()) {
-                ll.addView(hint(
-                    "还没有绑定任何应用。\n\n" +
-                        "用法：在下面的服务列表里长按一个读屏 → 点「绑定到应用」→ " +
-                        "勾选它负责的应用。\n\n" +
-                        "之后打开那些应用时会自动切到该读屏（互斥，会关掉其他读屏）。"
-                ))
-            } else {
-                // 按读屏分组显示，让用户一眼看清「谁负责哪些应用」
-                val byReader = boundMap.entries.groupBy { it.value }
-                val summary = buildString {
-                    append("当前绑定 ").append(boundMap.size).append(" 个应用：\n")
-                    byReader.forEach { (comp, list) ->
-                        val readerLabel = runCatching { SvcRepo.labelOf(this@MainActivity, comp) }
-                            .getOrDefault(comp)
-                        val names = list.take(3).joinToString("、") { e ->
-                            runCatching { AppScanner.labelOf(this@MainActivity, e.key) }
-                                .getOrDefault(e.key)
-                        }
-                        append("· ").append(readerLabel).append("：").append(names)
-                        if (list.size > 3) append(" 等 ").append(list.size).append(" 个")
-                        append("\n")
-                    }
-                    append("\n要修改：长按下面列表里的读屏 → 「绑定到应用」")
-                }
-                ll.addView(hint(summary))
-            }
-        }
 
         // ══ 读屏健康看板（2026-12-09 新增）══
         //
@@ -1427,7 +1382,6 @@ class MainActivity : AppCompatActivity() {
                 "\n\n「已启用但未绑定」表示系统标记了它崩溃过，切过去会没声音 —— " +
                 "轮询时会自动跳过并播报原因。"
         ))
-
         // ── 附加服务 ──
         // 用户原话：「有很多的读屏软件呢，它是要开启附加服务才能朗读更多的功能。
         //           比如说天坦和心智无障碍手机助手，它们的辅助服务和主服务
@@ -1457,32 +1411,84 @@ class MainActivity : AppCompatActivity() {
             "附加服务，${companionSummary()}。点击勾选，长按清空"
         ll.addView(cardWrap(companionRow))
 
-        svcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        ll.addView(svcList)
-        fillServices()
         return ScrollView(this).apply { addView(ll) }
     }
 
     private fun fillServices() {
         if (!::svcList.isInitialized) return
+        // 不在服务页时直接返回：svcList 这时可能还指着上一轮已经脱离视图树
+        // 的实例，继续往里塞卡片是纯浪费（每张卡片要解一个 PNG 图标）。
+        if (current != 1) return
 
-        // 同 fillHomeServices：SvcRepo.all() 在主线程会 ANR，改异步
-        svcList.removeAllViews()
-        svcList.addView(TextView(this).apply {
-            text = "正在读取服务…"
-            textSize = 13f
-            setTextColor(0xFF888888.toInt())
-            setPadding(dp(4), dp(12), dp(4), dp(12))
-        })
+        // 同 fillHomeServices：SvcRepo.all() 在主线程会 ANR，改异步。
+        //
+        // 局部刷新（2026-12-09）：已有卡片时不再先清空列表 ——
+        // 用户反馈「刷新时整个屏幕刷新」，清空+重建就是全屏闪。
+        // 只有首载（还没有卡片）才显示占位文字。
+        if (svcCardRefreshers.isEmpty()) {
+            svcList.removeAllViews()
+            svcList.addView(TextView(this).apply {
+                text = "正在读取服务…"
+                textSize = 13f
+                setTextColor(0xFF888888.toInt())
+                setPadding(dp(4), dp(12), dp(4), dp(12))
+            })
+        }
 
         val listBox = svcList
         Thread {
             val rows = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
             runOnUiThread {
                 if (svcList !== listBox) return@runOnUiThread
+                // 必须先判定：fillServicesWith 会把 refreshers 填满
+                val firstLoad = svcCardRefreshers.isEmpty()
                 fillServicesWith(rows)
+                if (firstLoad) scheduleServiceRescan(listBox, rows.size)
             }
         }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+    }
+
+    /** 首帧补扫的排期代号，页面销毁/重扫时自增作废旧任务。 */
+    private var svcRescanToken = 0
+
+    /** 首帧补扫的延迟：等系统无障碍管理器把服务列表补齐。 */
+    private val SERVICE_RESCAN_DELAY_MS = 700L
+
+    /**
+     * 首帧补扫（2026-12-09）。
+     *
+     * 用户原话：「第一页、第二页有些读屏软件没出来，但是我退出重新进来就行了，
+     *            刷新机制不行，别大范围刷新，但是还不能影响正常刷新。」
+     *
+     * 病因：冷启动时 AccessibilityManager.getInstalledAccessibilityServiceList()
+     * 偶尔返回不全（系统那一侧还没把服务列表灌完），而 SvcRepo 的缓存有 30 秒
+     * 有效期，于是这一份「缺项」的列表会被后续所有刷新复用。退出应用重进等于
+     * 重启进程、缓存清空，所以就好了 —— 这也解释了「重进就行」。
+     *
+     * 治法：只在**首帧**（还一张卡片都没有的时候）延迟 700 ms 强制作废缓存再扫一次；
+     * 扫出来条目变多了才重绘列表。不变就什么都不做 —— 不整页刷新、不闪屏。
+     *
+     * 为什么用 token 而不是 removeCallbacks：postDelayed 的 Runnable 每次都是新对象，
+     * 拿不到引用就删不掉，用自增 token 作废最省事。
+     */
+    private fun scheduleServiceRescan(listBox: LinearLayout, firstCount: Int) {
+        val token = ++svcRescanToken
+        window.decorView.postDelayed({
+            if (token != svcRescanToken) return@postDelayed
+            if (!::svcList.isInitialized || svcList !== listBox) return@postDelayed
+            Thread {
+                SvcRepo.invalidateAll()
+                val rows = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
+                runOnUiThread {
+                    if (token != svcRescanToken) return@runOnUiThread
+                    if (!::svcList.isInitialized || svcList !== listBox) return@runOnUiThread
+                    if (rows.size > firstCount) {
+                        Diag.log("svclist", "首帧补扫 $firstCount → ${rows.size}，补绘列表")
+                        fillServicesWith(rows)
+                    }
+                }
+            }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+        }, SERVICE_RESCAN_DELAY_MS)
     }
 
     /** 拿到数据后填充服务列表（在主线程调）。 */
@@ -1495,6 +1501,35 @@ class MainActivity : AppCompatActivity() {
                     .thenByDescending { it.enabled }
                     .thenBy { it.label.lowercase() }
             )
+
+        // ══ 局部刷新（2026-12-09）══
+        //
+        // 用户反馈：「切换服务、开关服务、刷新时整个屏幕刷新，
+        //   应该跟设置的界面一样，都是局部刷新。」
+        //
+        // 列表没变（同一批组件 + 折叠状态一致）→ 只更新每张卡片的
+        // 开/关状态与计数行，滚动位置和读屏焦点都不动。
+        // 列表真的变了（装/卸应用、折叠展开、隐藏项变化）才重建。
+        val othersOpen = AppSettings.othersExpanded(this)
+        val visibleComps = if (othersOpen) {
+            rows.map { it.comp }.toSet()
+        } else {
+            rows.filter { AssistantBridge.isScreenReaderComp(it.comp) }
+                .map { it.comp }.toSet()
+        }
+        if (rows.isNotEmpty() &&
+            svcCardRefreshers.isNotEmpty() &&
+            svcRenderedList === svcList &&
+            othersOpen == svcRenderedFold &&
+            visibleComps == svcRenderedComps
+        ) {
+            rows.forEach { row -> svcCardRefreshers[row.comp]?.invoke(row) }
+            if (::svcCount.isInitialized) {
+                svcCount.text = "共 ${rows.size} 个服务 · 已开启 ${rows.count { it.enabled }}"
+            }
+            return
+        }
+
         svcList.removeAllViews()
         if (::svcCount.isInitialized) {
             svcCount.text = "共 ${rows.size} 个服务 · 已开启 ${rows.count { it.enabled }}"
@@ -1537,23 +1572,33 @@ class MainActivity : AppCompatActivity() {
      * 「其他辅助功能」折叠区里，想用展开就行，不需要先手动隐藏。
      */
     private fun fillServicesGrouped(rows: List<SvcRow>) {
+        // 旧卡片引用先作废（局部刷新注册表在下面重建）
+        svcCardRefreshers.clear()
+
         // 按组件判断（不是包名）—— 同一个包里混着读屏和辅助服务
         val readers = rows.filter { AssistantBridge.isScreenReaderComp(it.comp) }
         val others = rows.filter { !AssistantBridge.isScreenReaderComp(it.comp) }
 
+        val othersOpen = AppSettings.othersExpanded(this)
+
         if (readers.isNotEmpty()) {
             svcList.addView(sectionTitle("读屏软件（${readers.size}）"))
-            addServiceGrid(svcList, readers, 80f)
+            addServiceGrid(svcList, readers, 80f, track = true)
         }
 
         if (others.isNotEmpty()) {
             svcList.addView(foldHeader(
                 title = "其他辅助功能（${others.size}）",
-                isOpen = AppSettings.othersExpanded(this),
+                isOpen = othersOpen,
                 hint = "其他辅助功能"
             ) { AppSettings.setOthersExpanded(this, !AppSettings.othersExpanded(this)); fillServices() })
-            if (AppSettings.othersExpanded(this)) addServiceGrid(svcList, others, 80f)
+            if (othersOpen) addServiceGrid(svcList, others, 80f, track = true)
         }
+
+        // 记录本次实际渲染的卡片集合 + 折叠状态，供局部刷新判定
+        svcRenderedComps = (if (othersOpen) rows else readers).map { it.comp }.toSet()
+        svcRenderedFold = othersOpen
+        svcRenderedList = svcList
     }
 
     /** 折叠分组标题：整行可点，读屏会念出展开状态与数量。 */
@@ -2551,6 +2596,54 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    /** 退出恢复等待：行标题（显示当前秒数）。 */
+    private fun exitConfirmRowText(): String =
+        "退出切换的等待时间：" +
+            (AppReaderBinding.exitConfirmMs(this) / 1000) + " 秒"
+
+    /** 退出恢复等待：滑块对话框（1–60 秒，改完立即生效）。 */
+    private fun exitConfirmDialog() {
+        val min = AppReaderBinding.EXIT_CONFIRM_MIN_S
+        val max = AppReaderBinding.EXIT_CONFIRM_MAX_S
+        val cur = (AppReaderBinding.exitConfirmMs(this) / 1000).toInt()
+        val sb = SeekBar(this).apply {
+            this.max = max - min
+            progress = cur - min
+        }
+        val tv = TextView(this).apply {
+            textSize = 16f
+            setTextColor(Color.parseColor(TEXT))
+            text = "离开绑定应用后，等待 $cur 秒再恢复原读屏"
+        }
+        sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                val v = p + min
+                tv.text = "离开绑定应用后，等待 $v 秒再恢复原读屏"
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) = Unit
+            override fun onStopTrackingTouch(s: SeekBar?) = Unit
+        })
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+            addView(tv)
+            addView(sb)
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("退出切换的等待时间（秒）")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val v = sb.progress + min
+                AppReaderBinding.setExitConfirmMs(this, v)
+                toast("已设为 $v 秒（下次切换生效）")
+                // 改完设置立即重建当前页，保证显示与配置一致
+                window.decorView.post { invalidateCurrentPage() }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     /** 按功能类别显示震动时长（含"已关闭"与"全局关闭"两种状态）。 */
     private fun vibLabelFor(ms: Int, kind: String): String {
         if (AppSettings.vibAllOff(this)) return "已全局关闭"
@@ -2607,19 +2700,43 @@ class MainActivity : AppCompatActivity() {
             AppSettings.ACT_NONE to "无动作",
             AppSettings.ACT_ENSURE_MASTER to "★ 确保守护服务开启（已开则不动，崩了才拉起）"
         )
-        // 逐个服务的「确保开启」
-        // 注意：这里 SvcRepo.all 有 3 秒缓存，通常已由首页异步填充，
-        // 命中缓存时是 O(1)。若缓存未命中会重新扫描（首次可能慢）。
-        val svcRowsForAction = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
-        svcRowsForAction.forEach {
+        // 逐个服务的「确保开启」与「切换」选项要靠服务列表拼出来。
+        //
+        // 2026-12-09 稳定性体检：原来这里直接调 SvcRepo.all()，注释还写着
+        // 「有 3 秒缓存，通常已由首页异步填充，命中缓存时是 O(1)」——但这条路的
+        // 调用点是设置页里点「锁屏时执行的动作」，用户从别的页面直接进来时缓存
+        // 早过期了，于是在 UI 线程扫 78 次 IPC + 44 次图标解码，点一下卡一秒多。
+        // 改成先读缓存（命中就立刻弹窗，绝大多数情况）；未命中再丢后台线程扫，
+        // 扫完回主线程弹窗。用户感知只是「弹窗慢了半拍」，不会卡界面。
+        val cached = SvcRepo.peek(this)
+        if (cached != null) {
+            appendActionOptions(opts, cached)
+            pickOption(title, opts, current, onPick)
+            return
+        }
+        Thread {
+            val rows = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                appendActionOptions(opts, rows)
+                pickOption(title, opts, current, onPick)
+            }
+        }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+    }
+
+    /** 把服务列表拼成「确保开启 / 切换」两组选项。pickAction 的两种路径共用。 */
+    private fun appendActionOptions(
+        opts: MutableList<Pair<String, String>>,
+        rows: List<SvcRow>
+    ) {
+        rows.forEach {
             opts.add(AppSettings.ACT_ENSURE_PREFIX + it.comp to "确保开启：${it.label}")
         }
         // 切换类放在后面，标注"不推荐用于锁屏"
         opts.add(AppSettings.ACT_MASTER to "切换守护服务（不推荐用于锁屏）")
-        svcRowsForAction.forEach {
+        rows.forEach {
             opts.add(AppSettings.ACT_PREFIX + it.comp to "切换：${it.label}（不推荐用于锁屏）")
         }
-        pickOption(title, opts, current, onPick)
     }
 
     // ---------- 设置 ----------
@@ -2722,6 +2839,16 @@ class MainActivity : AppCompatActivity() {
         ll.addView(cardWrap(clickRow("申请 Shizuku 授权（弹系统确认框）") { requestShizuku() }))
         ll.addView(cardWrap(clickRow("打开 Shizuku 应用") { openShizukuApp() }))
         ll.addView(cardWrap(clickRow("Shizuku 怎么激活（不用电脑）") { showShizukuGuide() }))
+        ll.addView(hint(
+            "Shizuku 授权另有一个用处：切换读屏后彻底结束旧读屏进程。" +
+                "\n\n未授权时只能做软杀，而 ColorOS 对读屏进程有额外保护 ——" +
+                "实测解绑后 am kill 也杀不掉，于是下次切回来会复用那个" +
+                "「半死」进程，表现为手势发黏、某些应用（如看图/拍照类）行为异常。" +
+                "\n\n授权后本应用调用 am force-stop 硬杀并确认进程消失，" +
+                "每次切回来都是全新冷启动。" +
+                "\n\n要授权：先点上面「申请 Shizuku 授权」，" +
+                "在弹窗里选「始终允许」。"
+        ))
 
         // 状态可能随时变（用户去激活了），给一个立即刷新的入口，
         // 不必等 1.2 秒的轮询。
@@ -2832,10 +2959,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 // 开启前先提示会影响其他读屏
                 if (v && TalkBackPlace.isOn(this@MainActivity).not()) {
-                    val others = runCatching {
-                        SvcRepo.all(this@MainActivity)
-                            .filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }
-                    }.getOrElse { emptyList() }
+                    // 2026-12-09 稳定性体检：这段只是「要不要提醒一句」，原来却调
+                    // SvcRepo.all() —— 缓存未命中就在 UI 线程扫 78 次 IPC + 44 次图标解码，
+                    // 用户点开关那一刻直接卡住。改成只读缓存，未命中就跳过提示
+                    // （提示可有可无，性能代价不可接受）。
+                    val others = SvcRepo.peek(this@MainActivity)
+                        ?.filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }
+                        .orEmpty()
                     if (others.isNotEmpty()) {
                         toast("开启占位会关闭当前读屏（读屏互斥）")
                     }
@@ -2926,6 +3056,248 @@ class MainActivity : AppCompatActivity() {
         ll.addView(cardWrap(clickRow("从 ZIP 恢复") { showZipRestore() }))
         ll.addView(cardWrap(clickRow("导出备份（剪贴板）") { showBackupExport() }))
         ll.addView(cardWrap(clickRow("导入备份（粘贴）") { showBackupImport() }))
+
+        // ══ 读屏轮询 / 按应用切换 / 静默应用（2026-12-09 迁入）══
+        //
+        // 用户原话：「读屏那些应该放上面，而设置的那些功能能移到设置里面去，
+        //            就设置里面去」
+        //
+        // 服务页现在只有读屏卡片本身（每天高频点按的区域），
+        // 所有「设置性质」的开关集中到本页，避免把服务列表压到屏幕外。
+        // ── 读屏轮询 ──
+        ll.addView(sectionTitle("读屏轮询"))
+
+        // 点击 = 勾选轮询列表；长按 = 绑定到某个手势
+        val rotateRow = selectorRow("轮询服务", rotateSummary()) {
+            showRotatePicker()
+        }
+        rotateRow.isLongClickable = true
+        rotateRow.setOnLongClickListener {
+            // 长按弹菜单：绑定手势 / 发送到桌面
+            androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
+                .setTitle("轮询服务")
+                .setItems(arrayOf("绑定到手势", "发送「轮询读屏」到桌面")) { _, which ->
+                    when (which) {
+                        0 -> showRotateGesturePicker()
+                        1 -> requestPinRotateShortcut()
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            true
+        }
+        rotateRow.contentDescription = "轮询服务，${rotateSummary()}。点击选择读屏，长按绑定手势"
+        ll.addView(cardWrap(rotateRow))
+        // ══ 按应用自动切换读屏（2026-12-09 新增）══
+        //
+        // 用户原话：
+        //   「扫描手机上的应用，右侧有一个绑定读屏软件。比如说打开微信，
+        //     自动就切换到哪一个读屏软件，打开到读书，就自动切换」
+        //
+        // 这是盲人真实工作流：微信看消息用列表导航强的读屏，
+        // 读书用长文朗读好的读屏，浏览器用 OCR 强的读屏。
+        // 以前只能手动切，切完再打开 App。
+        ll.addView(sectionTitle("按应用切换读屏"))
+        var abBusy = false
+        val abSw = MaterialSwitch(this).apply {
+            text = "打开应用时自动切换读屏"
+            textSize = 14f
+            setTextColor(Color.parseColor(TEXT))
+            isChecked = AppReaderBinding.enabled(this@MainActivity)
+            isFocusable = true
+            setOnCheckedChangeListener { _, v ->
+                if (abBusy) return@setOnCheckedChangeListener
+                AppReaderBinding.setEnabled(this@MainActivity, v)
+                toast(if (v) "已开启，请绑定应用" else "已关闭")
+                refreshSettingsUi()
+            }
+        }
+        ll.addView(cardWrap(abSw))
+
+        if (AppReaderBinding.enabled(this)) {
+            // ══ 退出恢复开关（2026-12-09）══
+            //
+            // 用户原话：「加一个开关，比如说单应用切换，是否退出，
+            //            恢复原有读屏的状态」
+            //
+            // 为什么需要这个开关：
+            //   不恢复的话，退出 QQ 后天坦还开着，用户再进别的应用又切一个，
+            //   两个读屏同时跑 —— 这是不允许的。
+            //   但有些用户就想「在哪儿都用同一个读屏」，那就关掉这个开关。
+            var reBusy = false
+            val restoreSw = MaterialSwitch(this).apply {
+                text = "退出应用时恢复原读屏"
+                textSize = 14f
+                setTextColor(Color.parseColor(TEXT))
+                isChecked = AppReaderBinding.restoreOnExit(this@MainActivity)
+                isFocusable = true
+                setOnCheckedChangeListener { _, v ->
+                    if (reBusy) return@setOnCheckedChangeListener
+                    AppReaderBinding.setRestoreOnExit(this@MainActivity, v)
+                    toast(
+                        if (v) "退出绑定应用时会切回进入前的读屏"
+                        else "退出后保持当前读屏，不再恢复"
+                    )
+                    refreshSettingsUi()
+                }
+            }
+            ll.addView(cardWrap(restoreSw))
+            ll.addView(hint(
+                "开启：桌面(解说) → 进QQ(切天坦) → 退出QQ 自动切回解说。" +
+                    "\n\n关闭：退出后仍保持天坦，直到你进下一个绑定应用。" +
+                    "\n\n无论开关如何，恢复时都是「切回原读屏」而不是「关掉」——" +
+                    "绝不会出现退出后没有任何读屏的情况。"
+            ))
+
+            // ══ 退出恢复等待时间（2026-12-09 用户要求可调）══
+            //
+            // 用户原话：「从 QQ 切换到桌面、从 QQ 切换到微信，这些读屏
+            //            切换的时间，在设置里增加一个可以自己控制，
+            //            默认设置五秒，到时候想调多少就调多少」
+            ll.addView(clickRow(exitConfirmRowText()) {
+                exitConfirmDialog()
+            })
+            ll.addView(hint(
+                "从绑定应用（如 QQ）切到桌面或微信后，等多少秒才切回原读屏。" +
+                    "\n\n太短：应用内弹窗/分享面板会被误判成「已退出」，读屏来回跳。" +
+                    "\n太长：按 Home 回桌面后，要等久一点才恢复原读屏。" +
+                    "\n\n默认 5 秒。范围 1–60 秒，拖动滑块即改，改完立即生效。"
+            ))
+
+            // ══ 小窗 / 多窗口切换开关（2026-12-09）══
+            //
+            // 用户原话：「开启这个分享小窗模式，两个随便跳，跳得比较厉害，
+            //            要就把它小窗模式也加上切换，要就关闭小窗模式切换，
+            //            让它稳定稳定」
+            //
+            // 小窗模式下两个应用轮流抢前台，包名每次不同，
+            // 盲目跟着切会导致读屏每秒来回跳。
+            //
+            // 两种策略供用户选：
+            //   · 开启：检测到抖动时静默 8 秒，稳定后再切
+            //   · 关闭：小窗里完全不切，保持进入小窗前的读屏
+            var mwBusy = false
+            val mwSw = MaterialSwitch(this).apply {
+                text = "小窗 / 分屏时也自动切换"
+                textSize = 14f
+                setTextColor(Color.parseColor(TEXT))
+                isChecked = AppReaderBinding.switchInMultiWindow(this@MainActivity)
+                isFocusable = true
+                setOnCheckedChangeListener { _, v ->
+                    if (mwBusy) return@setOnCheckedChangeListener
+                    AppReaderBinding.setSwitchInMultiWindow(this@MainActivity, v)
+                    toast(
+                        if (v) "小窗时会在稳定后切换（抖动期间暂停）"
+                        else "小窗时保持当前读屏，不再切换"
+                    )
+                    refreshSettingsUi()
+                }
+            }
+            ll.addView(cardWrap(mwSw))
+            ll.addView(hint(
+                "小窗模式或分屏下，两个应用会轮流抢前台。如果盲目跟着切，" +
+                    "读屏会每秒来回跳。\n\n" +
+                    "开启：抖动期间暂停切换，等你稳定下来再切。\n" +
+                    "关闭：小窗里完全不切，保持进小窗前的读屏（最稳定）。\n\n" +
+                    "建议：如果觉得跳得厉害，就关掉这个开关。"
+            ))
+
+            ll.addView(clickRow("清理退出恢复记录") {
+                AppReaderBinding.clearEnterStatePublic(this@MainActivity)
+                toast("已清理（下次进绑定应用会重新记录）")
+            })
+
+            // ══ 静默应用（2026-12-09）══
+            //
+            // 用户原话：「选中的软件只要打开了，这个读屏软件全部关闭，
+            //            因为有的银行什么它检测」
+            //
+            // 金融类 App 会检测无障碍服务，检测到就限制功能。
+            // 盲人用户只能反复手动开关，登录时还看不见界面。
+            //
+            // 这个功能自动处理：进静默应用 → 关所有读屏；离开 → 恢复。
+            ll.addView(sectionTitle("静默应用（打开时关闭读屏）"))
+            var slBusy = false
+            val slSw = MaterialSwitch(this).apply {
+                text = "打开这些应用时关闭所有读屏"
+                textSize = 14f
+                setTextColor(Color.parseColor(TEXT))
+                isChecked = SilenceApps.enabled(this@MainActivity)
+                isFocusable = true
+                setOnCheckedChangeListener { _, v ->
+                    if (slBusy) return@setOnCheckedChangeListener
+                    SilenceApps.setEnabled(this@MainActivity, v)
+                    toast(
+                        if (v) "已开启，请选择要在其中静默的应用"
+                        else "已关闭" + if (SilenceApps.isSilenced(this@MainActivity)) "，并已恢复读屏" else ""
+                    )
+                    refreshSettingsUi()
+                }
+            }
+            ll.addView(cardWrap(slSw))
+
+            if (SilenceApps.enabled(this)) {
+                ll.addView(clickRow("选择静默应用（" + SilenceApps.list(this).size + " 个）") {
+                    Thread {
+                        val apps = runCatching { AppScanner.scan(this@MainActivity, includeSystem = true) }
+                            .getOrElse { emptyList() }
+                        runOnUiThread { showSilenceAppPicker(apps) }
+                    }.start()
+                })
+                ll.addView(hint(
+                    "适用场景：银行、证券、支付类应用检测到无障碍服务会限制功能。\n\n" +
+                        "进入这些应用会自动关闭所有读屏，离开后自动恢复。" +
+                        "\n\n注意：静默期间你会听不到任何朗读，需要看清界面再操作。" +
+                        "如果需要朗读，请先退出该应用。"
+                ))
+                if (SilenceApps.isSilenced(this)) {
+                    ll.addView(clickRow("⚠ 当前正在静默中，点此立即恢复读屏") {
+                        SilenceApps.restoreNow(this@MainActivity)
+                        toast("正在恢复读屏")
+                        refreshSettingsUi()
+                    })
+                }
+            }
+
+            // ══ 绑定入口不在这里（2026-12-09 调整）══
+            //
+            // 用户原话：「每个读屏绑定的肯定不一样，在那里选择太麻烦，
+            //            就按照弹窗绑定比较合理」
+            //
+            // 正确路径：服务页 → 长按某个读屏卡片 → 「绑定到应用」
+            // 这样一次操作能绑一批应用，而且是「从这个读屏出发」思考，
+            // 符合使用者心智。
+            //
+            // 这里只显示当前绑定概况 + 操作指引。
+            val boundMap = AppReaderBinding.bindings(this)
+            if (boundMap.isEmpty()) {
+                ll.addView(hint(
+                    "还没有绑定任何应用。\n\n" +
+                        "用法：在下面的服务列表里长按一个读屏 → 点「绑定到应用」→ " +
+                        "勾选它负责的应用。\n\n" +
+                        "之后打开那些应用时会自动切到该读屏（互斥，会关掉其他读屏）。"
+                ))
+            } else {
+                // 按读屏分组显示，让用户一眼看清「谁负责哪些应用」
+                val byReader = boundMap.entries.groupBy { it.value }
+                val summary = buildString {
+                    append("当前绑定 ").append(boundMap.size).append(" 个应用：\n")
+                    byReader.forEach { (comp, list) ->
+                        val readerLabel = runCatching { SvcRepo.labelOf(this@MainActivity, comp) }
+                            .getOrDefault(comp)
+                        val names = list.take(3).joinToString("、") { e ->
+                            runCatching { AppScanner.labelOf(this@MainActivity, e.key) }
+                                .getOrDefault(e.key)
+                        }
+                        append("· ").append(readerLabel).append("：").append(names)
+                        if (list.size > 3) append(" 等 ").append(list.size).append(" 个")
+                        append("\n")
+                    }
+                    append("\n要修改：长按下面列表里的读屏 → 「绑定到应用」")
+                }
+                ll.addView(hint(summary))
+            }
+        }
         return ScrollView(this).apply { addView(ll) }
     }
 
@@ -3519,11 +3891,25 @@ class MainActivity : AppCompatActivity() {
      */
     private fun shareDiagBundle() {
         android.util.Log.e("A11YDIAG", "shareDiagBundle 开始")
-        val zip = runCatching { buildDiagBundle() }
+        // 2026-12-09 稳定性体检：buildDiagBundle 里有两处全量扫服务
+        // （SvcRepo.all 约 78 次 IPC + 44 次图标解码），原来在 UI 线程同步跑，
+        // 用户点一下「导出诊断」就 ANR。现在整体挪到后台线程，只把
+        // 「弹分享面板 / 弹错误提示」留在主线程。
+        Thread {
+            val zip = runCatching { buildDiagBundle() }.also {
+                it.exceptionOrNull()?.let { e ->
+                    android.util.Log.e("A11YDIAG", "打包失败", e)
+                }
+            }
+            runOnUiThread { finishShareDiagBundle(zip) }
+        }.start()
+    }
+
+    /** 打包结束后的主线程收尾：只有这里碰 UI。 */
+    private fun finishShareDiagBundle(zip: Result<java.io.File?>) {
         val zipFile = zip.getOrNull()
         if (zipFile == null) {
             val why = zip.exceptionOrNull()
-            android.util.Log.e("A11YDIAG", "打包失败", why)
             Diag.log("app", "打包失败: ${why?.javaClass?.simpleName}: ${why?.message}")
             toast("打包失败：${why?.message ?: "未知原因"}")
             return
@@ -3647,8 +4033,12 @@ class MainActivity : AppCompatActivity() {
             enabled.forEach { svc.appendLine("  $it") }
             svc.appendLine()
             svc.appendLine("全部已安装服务:")
+            // 2026-12-09 稳定性体检：这里原来每行都调 SvcRepo.isEnabled()，
+            // 而它内部每次都重新读一遍 Settings.Secure（1 次 IPC）。
+            // 45 个服务 = 45 次 IPC，叠在 all() 的 78 次之上，
+            // 直接把「导出诊断」拖成 ANR。enabled 集合上面已经算好，直接复用。
             SvcRepo.all(this).forEach { row ->
-                val on = SvcRepo.isEnabled(this, row.comp)
+                val on = enabled.contains(SvcRepo.normalize(row.comp))
                 svc.appendLine("  [${if (on) "ON " else "off"}] ${row.comp}  @${row.label}")
             }
         }
@@ -4264,20 +4654,20 @@ class MainActivity : AppCompatActivity() {
      *
      * 用户原话：「发送到这个桌面的图标啊，不是解说的图标」
      *
-     * 做法：从 SvcRepo.all() 里找到该组件对应的 SvcRow.icon
-     * （SvcRow 已经把应用图标加载好了），转成 Icon。
+     * 做法：从 SvcRepo 的图标缓存里取该组件的图标，转成 Icon。
      * 找不到就退回 App 图标。
+     *
+     * 2026-12-09 稳定性体检：原来这里调 SvcRepo.all(this, userOnly = false)。
+     * 两个问题：①这条路从长按菜单「发送到桌面」直接走 UI 线程，缓存未命中就
+     * 扫 78 次 IPC + 44 次图标解码；②传了 userOnly = false，与默认缓存键不一致，
+     * 服务页用默认值填的缓存它一律不认，等于每次都强制全扫。
+     * 图标本来就在 iconCache 里，改用 SvcRepo.iconOf（未命中退回包图标，1 次 IPC）。
      */
     private fun buildShortcutIcon(comp: String): android.graphics.drawable.Icon {
         if (comp.isEmpty()) {
             return android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_launcher)
         }
-        val norm = SvcRepo.normalize(comp)
-        val drawable = runCatching {
-            SvcRepo.all(this, userOnly = false)
-                .firstOrNull { SvcRepo.normalize(it.comp) == norm }
-                ?.icon
-        }.getOrNull()
+        val drawable = runCatching { SvcRepo.iconOf(this, comp) }.getOrNull()
 
         return if (drawable != null) {
             // 转 Bitmap 再包成 Icon —— 直接 createWithAdaptiveBitmap 在某些 ROM 上会崩
@@ -4875,6 +5265,132 @@ private fun openBatteryOptimization() {
             "appbind",
             "打开绑定弹窗 reader=" + readerComp + " 应用=" + apps.size + " 个"
         )
+    }
+
+
+    /**
+     * 选择静默应用：勾选要在其中关闭读屏的应用。
+     *
+     * 用户原话：
+     *   「设置里面可以再加一个功能，就是选中的软件只要打开了，
+     *     这个读屏软件全部关闭，因为有的银行什么它检测」
+     *
+     * 交互（针对读屏用户）：
+     *   · 顶部搜索框，输入即过滤（几十上百个应用，必须能秒定位）
+     *   · 每行一个应用，勾选 = 打开时静默
+     *   · 包含系统应用（银行类有些是预装的）
+     */
+    private fun showSilenceAppPicker(apps: List<AppScanner.AppRow>) {
+        if (apps.isEmpty()) {
+            toast("没有扫描到应用")
+            return
+        }
+
+        val selected = HashSet<String>(SilenceApps.list(this))
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(6))
+        }
+
+        val search = android.widget.EditText(this).apply {
+            hint = "搜索应用名"
+            textSize = 15f
+            setSingleLine(true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            contentDescription = "搜索应用，输入应用名可过滤列表"
+        }
+        box.addView(search)
+
+        val counter = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor(SUB))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+        }
+        box.addView(counter)
+
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        box.addView(listBox)
+
+        lateinit var render: () -> Unit
+        render = {
+            val q = search.text?.toString()?.trim().orEmpty()
+            listBox.removeAllViews()
+            counter.text = "已选 " + selected.size + " 个应用"
+
+            val shown = apps
+                .filter {
+                    q.isEmpty() || it.label.contains(q, ignoreCase = true) ||
+                        it.pkg.contains(q, ignoreCase = true)
+                }
+                .sortedWith(
+                    compareByDescending<AppScanner.AppRow> { it.pkg in selected }
+                        .thenBy { it.label }
+                )
+
+            if (shown.isEmpty()) {
+                listBox.addView(TextView(this@MainActivity).apply {
+                    text = if (q.isEmpty()) "没有应用" else "没有匹配「" + q + "」的应用"
+                    textSize = 14f
+                    setTextColor(Color.parseColor(SUB))
+                    setPadding(dp(4), dp(16), dp(4), dp(16))
+                })
+            } else {
+                shown.forEach { row ->
+                    val cb = androidx.appcompat.widget.AppCompatCheckBox(this@MainActivity).apply {
+                        text = row.label
+                        textSize = 15f
+                        setTextColor(Color.parseColor(TEXT))
+                        isChecked = row.pkg in selected
+                        isFocusable = true
+                        setPadding(dp(4), dp(10), dp(4), dp(10))
+                        contentDescription =
+                            row.label + if (row.pkg in selected)
+                                "，已选，打开时会关闭读屏"
+                            else "，未选"
+                        setOnCheckedChangeListener { _, v ->
+                            if (v) selected.add(row.pkg) else selected.remove(row.pkg)
+                            counter.text = "已选 " + selected.size + " 个应用"
+                        }
+                    }
+                    listBox.addView(cb)
+                }
+            }
+        }
+
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) = render()
+        })
+
+        render()
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("选择静默应用")
+            .setView(androidx.core.widget.NestedScrollView(this).apply { addView(box) })
+            .setPositiveButton("保存") { _, _ ->
+                SilenceApps.setList(this, selected)
+                // 有选了应用但总开关没开 → 自动开
+                if (selected.isNotEmpty() && !SilenceApps.enabled(this)) {
+                    SilenceApps.setEnabled(this, true)
+                    toast("已开启静默应用，共 " + selected.size + " 个")
+                } else {
+                    toast("已保存 " + selected.size + " 个静默应用")
+                }
+                fillServices()
+            }
+            .setNeutralButton("全不选") { _, _ ->
+                selected.clear()
+                render()
+                toast("已清空勾选，记得点保存")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+
+        Diag.log("silence", "打开选择器，候选 " + apps.size + " 个，已选 " + selected.size)
     }
 
 

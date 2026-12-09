@@ -330,7 +330,8 @@ object StuckServiceRepair {
             if (AppSettings.assistantBridgeOn(ctx)) {
                 add(TapAgentService.COMP)
             }
-            addAll(locked)
+            // 读屏唯一性：其他读屏在跑时，重绑范围不含被切走的读屏
+            addAll(locked.filter { ReaderGate.soleGuardOk(ctx, it) })
         }.map { SvcRepo.normalize(it) }.distinct()
     }
 

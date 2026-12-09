@@ -170,6 +170,24 @@ class DaemonService : Service() {
             Diag.log("daemon", "已启用零延迟恢复通道")
         }
 
+        // ══ 静默应用自愈（2026-12-09）══
+        //
+        // 场景：用户进了银行 App，读屏被静默关闭，此时进程被 o-kill。
+        // 重启后如果不知道"上次静默了什么"，用户就永久失声了。
+        //
+        // 所以启动时检查：如果存在未恢复的记录，且当前不在静默应用里，
+        // 立即补回读屏。
+        runCatching {
+            val mainAlive = isMainProcessAlive()
+            if (mainAlive) {
+                // 主进程活着时由它自己处理，避免两个进程抢
+                Diag.log("daemon", "主进程在跑，静默自愈交给主进程")
+            } else {
+                Diag.log("daemon", "主进程不在，检查静默状态")
+                SilenceApps.healOnStart(this, currentFrontPkg())
+            }
+        }
+
         Diag.log("daemon", "开始监视主进程，间隔 ${CHECK_INTERVAL_MS / 1000}s")
     }
 
@@ -197,6 +215,12 @@ class DaemonService : Service() {
             ).orEmpty()
             raw.contains(packageName)
         }.getOrDefault(false)
+
+        // ══ 读屏唯一性巡检（2026-12-09）══
+        //
+        // 用户要求：不管任何原因，读屏只能有一个在跑。
+        // 这里收敛「任何来源」造成的并存（系统竞态/历史脏数据/其他 App 写入）。
+        runCatching { ReaderGate.sweep(this, "daemon") }
 
         if (mainAlive && a11yOk) return   // 一切正常
 
@@ -253,6 +277,18 @@ class DaemonService : Service() {
      *
      * 用 /proc 扫描自己包名的进程 —— 不需要任何 IPC 或权限。
      */
+    /**
+     * 当前前台应用包名（尽力猜测）。
+     *
+     * 用 AccessibilityManager 拿不到前台，这里退而求其次：
+     * 读最近一次记录的前台包名（由主进程写入）。
+     * 如果读不到就返回空字符串 → healOnStart 会执行恢复。
+     *
+     * 为什么保守：宁可多恢复一次读屏，也不能因为判断不出前台而让用户失声。
+     */
+    private fun currentFrontPkg(): String =
+        SvcRepo.prefs(this).getString("last_foreground_pkg", "").orEmpty()
+
     private fun isMainProcessAlive(): Boolean {
         return runCatching {
             val myPid = android.os.Process.myPid()

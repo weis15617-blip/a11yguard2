@@ -36,9 +36,11 @@ object Diag {
         // 在这里读设置，而不是依赖调用方先赋值：
         // 多个入口（前台服务 / 无障碍服务 / App）都会 init，漏掉一处就会绕过过滤。
         runCatching { onlyAnomalies = AppSettings.logOnlyAnomalies(ctx) }
-        if (buf.isEmpty()) {
-            runCatching {
-                file(ctx).readLines().takeLast(MAX).forEach { buf.addLast(it) }
+        synchronized(lock) {
+            if (buf.isEmpty()) {
+                runCatching {
+                    file(ctx).readLines().takeLast(MAX).forEach { buf.addLast(it) }
+                }
             }
         }
     }
@@ -73,19 +75,48 @@ object Diag {
     /** 明确丢弃的噪音标签：纯装饰性、成功流水账 */
     private val NEVER_KEEP = setOf("icon", "svcrepo", "home")
 
-    @Synchronized
+    /**
+     * 保护 buf / pending / lastFlushAt 的内存状态。
+     *
+     * ══ 为什么不再用 @Synchronized 一锁到底（2026-12-09 稳定性体检）══
+     *
+     * 原来 log() 是 @Synchronized，而它在锁内直接 flushLocked() 写盘。
+     * 后果：任何一条日志只要触发 flush，就把「整个进程里所有写日志的线程」
+     * 都堵在磁盘 IO 上（appendText 打开/写/关闭文件，几十毫秒起）。
+     *
+     * 而写日志的地方恰恰是：无障碍主线程（onAccessibilityEvent）、
+     * UI 主线程（MainActivity 刷新）、daemon、GuardService。
+     * 无障碍主线程被拖 50ms，输入事件就排不上队 → ANR。
+     *
+     * 现在：锁内只做内存操作（入队 + 判断是否该 flush + 把批次取出来），
+     * 真正的磁盘写入在锁外做，由 ioLock 串行化（防止两线程同时 rotate）。
+     */
+    private val lock = Any()
+
+    /** 串行化磁盘写入：并发 appendText 会交错，并发 rotate 会互相覆盖。 */
+    private val ioLock = Any()
+
     fun log(tag: String, msg: String) {
         if (onlyAnomalies && !shouldKeep(tag, msg)) return
-        val line = "${fmt.format(Date())} [$tag] $msg"
-        buf.addLast(line)
-        while (buf.size > MAX) buf.removeFirst()
-        if (app == null) return
-        // 攒一批再落盘：原来每条日志都 appendText 一次（打开/写入/关闭文件），
-        // 摇一摇这类每秒十几条的来源会把主线程拖在 IO 上。
-        // 现在攒到 FLUSH_EVERY 条或超过 FLUSH_MS 才真正写一次。
-        pending.add(line)
-        val now = SystemClock.elapsedRealtime()
-        if (pending.size >= FLUSH_EVERY || now - lastFlushAt >= FLUSH_MS) flushLocked()
+        val line = fmt.format(Date()) + " [$tag] " + msg
+        var batch: String? = null
+        synchronized(lock) {
+            buf.addLast(line)
+            while (buf.size > MAX) buf.removeFirst()
+            if (app == null) return
+            // 攒一批再落盘：原来每条日志都 appendText 一次（打开/写入/关闭文件），
+            // 摇一摇这类每秒十几条的来源会把主线程拖在 IO 上。
+            // 现在攒到 FLUSH_EVERY 条或超过 FLUSH_MS 才真正写一次。
+            pending.add(line)
+            val now = SystemClock.elapsedRealtime()
+            if (pending.size >= FLUSH_EVERY || now - lastFlushAt >= FLUSH_MS) {
+                lastFlushAt = now
+                batch = pending.joinToString("\n")
+                pending.clear()
+            }
+        }
+        // 锁外写盘
+        batch?.let { writeBatch(it) }
     }
 
     /**
@@ -128,21 +159,31 @@ object Diag {
     private val pending = ArrayList<String>(64)
     private var lastFlushAt = 0L
 
-    /** 把攒下的行一次性追加到文件，并做大小轮转 */
-    private fun flushLocked() {
-        if (pending.isEmpty()) return
+    /** 锁外写盘（ioLock 串行化）。 */
+    private fun writeBatch(batch: String) {
         val ctx = app ?: return
-        val batch = pending.joinToString("\n")
-        pending.clear()
-        lastFlushAt = SystemClock.elapsedRealtime()
-        runCatching {
-            val f = file(ctx)
-            // 文件超过上限就轮转：只保留最后 MAX_KEEP_LINES 行。
-            // 用流式读取而不是 readLines()，避免把一个很大的日志整个读进内存
-            // （曾经累积到 12 万行，readLines 会一次性吃掉好几 MB）。
-            if (f.length() > MAX_BYTES) rotateLocked(f)
-            f.appendText(batch + "\n")
+        synchronized(ioLock) {
+            runCatching {
+                val f = file(ctx)
+                // 文件超过上限就轮转：只保留最后 MAX_KEEP_LINES 行。
+                // 用流式读取而不是 readLines()，避免把一个很大的日志整个读进内存
+                // （曾经累积到 12 万行，readLines 会一次性吃掉好几 MB）。
+                if (f.length() > MAX_BYTES) rotateLocked(f)
+                f.appendText(batch + "\n")
+            }
         }
+    }
+
+    /** 把攒下的行一次性追加到文件（调用方需持有 ioLock 或处于单线程上下文）。 */
+    private fun flushLocked() {
+        val batch: String
+        synchronized(lock) {
+            if (pending.isEmpty()) return
+            batch = pending.joinToString("\n")
+            pending.clear()
+            lastFlushAt = SystemClock.elapsedRealtime()
+        }
+        writeBatch(batch)
     }
 
     /**
@@ -200,22 +241,21 @@ object Diag {
     }
 
     /** 立刻把缓冲写盘（清空/导出前调用） */
-    @Synchronized
     fun flush() {
         flushLocked()
     }
 
-    @Synchronized
     fun dump(): String {
         flushLocked()
-        return buf.joinToString("\n")
+        synchronized(lock) { return buf.joinToString("\n") }
     }
 
-    @Synchronized
     fun clear() {
-        pending.clear()
-        buf.clear()
-        app?.let { runCatching { file(it).writeText("") } }
+        synchronized(lock) {
+            pending.clear()
+            buf.clear()
+        }
+        app?.let { ctx -> synchronized(ioLock) { runCatching { file(ctx).writeText("") } } }
     }
 
     fun file(ctx: Context): File = File(ctx.filesDir, FILE)

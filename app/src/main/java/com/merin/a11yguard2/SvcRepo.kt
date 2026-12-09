@@ -43,7 +43,13 @@ object SvcRepo {
     @Volatile
     private var cachedUserOnly: Boolean = false
 
-    /** 缓存有效期。3 秒内复用，足够覆盖一次界面重建的全部调用。 */
+    /**
+     * 缓存有效期 30 秒。
+     *
+     * 历史遗留：注释原本写「3 秒」，但常量一直是 30 秒，属笔误，2026-12-09 对齐。
+     * 取 30 秒是因为界面重建一次要调 7 次 all()，3 秒窗口在慢设备上会被打穿，
+     * 退化成每次都全扫（78 次 IPC + 44 次图标解码）→ 直接 ANR。
+     */
     private const val CACHE_TTL_MS = 30000L
 
     /**
@@ -68,6 +74,22 @@ object SvcRepo {
     }
 
     fun clearIconCache() = iconCache.evictAll()
+
+    /**
+     * 取某个组件已有的图标，**不扫全表**。
+     *
+     * 2026-12-09 稳定性体检新增。原来 MainActivity.buildShortcutIcon 为了拿一个图标
+     * 调 `SvcRepo.all(this, userOnly = false)`（缓存键与默认值不一致，必然二次全扫，
+     * 78 次 IPC + 44 次图标解码），而这条路是从长按菜单「发送到桌面」直接走到的 UI 线程。
+     * 图标本来就在 iconCache 里（服务列表已经加载过），未命中就退回包图标（1 次 IPC）。
+     */
+    fun iconOf(ctx: Context, comp: String): Drawable? {
+        val norm = normalize(comp)
+        iconCache.get(comp)?.let { return it }
+        iconCache.get(norm)?.let { return it }
+        val pkg = norm.substringBefore('/')
+        return runCatching { ctx.packageManager.getApplicationIcon(pkg) }.getOrNull()
+    }
 
     private fun iconFor(ctx: Context, comp: String, pkg: String, fromResolve: Drawable?): Drawable? {
         iconCache.get(comp)?.let { return it }
@@ -127,6 +149,21 @@ fun enabledComps(ctx: Context): Set<String> {
     }
 
     fun isEnabled(ctx: Context, comp: String): Boolean = enabledComps(ctx).contains(normalize(comp))
+
+    /**
+     * 只看缓存，**绝不触发扫描**。命中返回结果，未命中返回 null。
+     *
+     * 2026-12-09 稳定性体检新增。存在的理由：
+     * 有些调用点必须在 UI 线程立刻决定「现在能不能弹窗」，又不能让 all()
+     * 在缓存未命中时同步扫 78 次 IPC + 44 次图标解码（那是 ANR 的成因）。
+     * 有了 peek，这些点就能「命中就同步用，未命中就丢后台线程再弹」。
+     */
+    fun peek(ctx: Context, userOnly: Boolean = AppSettings.onlyUserApps(ctx)): List<SvcRow>? {
+        val hit = cachedAll ?: return null
+        if (System.currentTimeMillis() - cachedAllAt >= CACHE_TTL_MS) return null
+        if (cachedUserOnly != userOnly) return null
+        return hit
+    }
 
     fun all(ctx: Context, userOnly: Boolean = AppSettings.onlyUserApps(ctx)): List<SvcRow> {
         // ── 缓存命中直接返回 ──

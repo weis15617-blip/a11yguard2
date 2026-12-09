@@ -1,4 +1,4 @@
-plugins {
+﻿plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
@@ -30,8 +30,8 @@ android {
         minSdk = 26
         targetSdk = 34
         // 3.0.0：新增语音控制（系统辅助应用+自定义关键词）；修重命名不刷新；震动改预定义效果
-        versionCode = 83500
-        versionName = "8.14.0"
+        versionCode = 83800 + 363
+        versionName = "8.20.0"
 
         // ── 内置更新源（编译期注入）──
         //

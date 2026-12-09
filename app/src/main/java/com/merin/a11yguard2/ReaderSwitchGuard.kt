@@ -125,29 +125,74 @@ object ReaderSwitchGuard {
      *   震动只能表达"有事情发生"，不能表达"切到了哪个"。
      *   多读屏场景下用户需要知道切到了什么。
      */
+    // ══ 共享 TTS 引擎（2026-12-09 稳定性体检）══
+    //
+    // 原来每次播报都 new 一个 TextToSpeech，4 秒后 shutdown。两个代价：
+    //   · 引擎冷启动 200–800ms，播报永远慢半拍；切换读屏后 1 秒才听到
+    //     「已切到 解说」，用户以为没成功，容易重复按手势 → 又切回去。
+    //   · 新建/销毁本身要跨进程绑定 TTS 服务，连按两次会互相打断，
+    //     第二次的 speak 被第一次的 shutdown 掐掉 → 静默。
+    //
+    // 改成进程内单例：首次用到才创建，之后复用；空闲 30 秒后释放，
+    // 不长期占用引擎（TTS 服务占用会拉高待机耗电，用户抱怨过续航）。
+    @Volatile private var ttsEngine: android.speech.tts.TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    private val ttsLock = Any()
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private val ttsIdle = Runnable {
+        synchronized(ttsLock) {
+            runCatching { ttsEngine?.shutdown() }
+            ttsEngine = null
+            ttsReady = false
+        }
+    }
+
+    private const val TTS_IDLE_MS = 30_000L
+
+    private fun ensureTts(ctx: Context): android.speech.tts.TextToSpeech? = synchronized(ttsLock) {
+        ttsEngine?.let { return it }
+        val app = ctx.applicationContext ?: ctx
+        lateinit var engine: android.speech.tts.TextToSpeech
+        engine = android.speech.tts.TextToSpeech(app) { status ->
+            if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                ttsReady = true
+            } else {
+                Diag.log("switchguard", "TTS 初始化失败 status=" + status)
+            }
+        }
+        ttsEngine = engine
+        engine
+    }
+
     fun announce(ctx: Context, text: String) {
         runCatching {
-            // 用数组做可变捕获（Kotlin 闭包只能捕获 val）
-            val holder = arrayOfNulls<android.speech.tts.TextToSpeech>(1)
-            val tts = android.speech.tts.TextToSpeech(ctx) { status ->
-                if (status != android.speech.tts.TextToSpeech.SUCCESS) {
-                    Diag.log("switchguard", "TTS 初始化失败 status=" + status)
-                    return@TextToSpeech
+            mainHandler.removeCallbacks(ttsIdle)
+            val engine = ensureTts(ctx) ?: return
+            // 引擎可能还在初始化：每 50ms 复查一次，最多等 1 秒。
+            // 等不到就放弃播报并释放引擎，让下次重新创建
+            // （旧代码在这种情况下会直接静默返回，用户永远等不到反馈）。
+            mainHandler.post(object : Runnable {
+                private var tries = 0
+                override fun run() {
+                    if (!ttsReady) {
+                        if (tries++ < 20) {
+                            mainHandler.postDelayed(this, 50L)
+                        } else {
+                            Diag.log("switchguard", "TTS 1 秒内未就绪，放弃播报：" + text)
+                            mainHandler.post(ttsIdle)
+                        }
+                        return
+                    }
+                    runCatching {
+                        engine.language = java.util.Locale.CHINA
+                        engine.setSpeechRate(1.0f)
+                        engine.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "reader_switch")
+                    }.onFailure {
+                        Diag.log("switchguard", "TTS speak 失败：" + it.javaClass.simpleName)
+                    }
+                    mainHandler.postDelayed(ttsIdle, TTS_IDLE_MS)
                 }
-                runCatching {
-                    val t0 = holder[0] ?: return@runCatching
-                    t0.language = java.util.Locale.CHINA
-                    t0.setSpeechRate(1.0f)
-                    t0.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "reader_switch")
-                    // 播完就释放，避免长期占用 TTS 引擎
-                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                        runCatching { t0.shutdown() }
-                    }, 4000L)
-                }.onFailure {
-                    Diag.log("switchguard", "TTS speak 失败：" + it.javaClass.simpleName)
-                }
-            }
-            holder[0] = tts
+            })
         }.onFailure {
             Diag.log("switchguard", "announce 失败：" + it.javaClass.simpleName)
         }

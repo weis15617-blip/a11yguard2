@@ -172,7 +172,8 @@ object A11yStateWatcher {
                 if (AppSettings.tapDesiredOn(ctx)) add(TapAgentService.COMP)
             }
             if (AppSettings.assistantBridgeOn(ctx)) add(TapAgentService.COMP)
-            addAll(AppSettings.lockedComps(ctx))
+            // 读屏唯一性：其他读屏在跑时，掉线拉活不拉被切走的读屏
+            addAll(AppSettings.lockedComps(ctx).filter { ReaderGate.soleGuardOk(ctx, it) })
         }.map { SvcRepo.normalize(it) }.distinct()
 
         val active = activeComps(ctx)

@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.PowerManager
 
 /**
@@ -52,7 +53,15 @@ object ScreenStateWatcher {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
             }
-            c.registerReceiver(r, filter)
+            // Android 13+ 动态注册非系统广播必须显式声明导出性，
+            // 否则抛 SecurityException 被下面的 runCatching 吞掉 →
+            // 亮屏/灭屏广播静默失效（锁屏动作全部失灵）。
+            // 与本项目 AccessibilityServices / BackTapWatcher 的写法保持一致。
+            if (Build.VERSION.SDK_INT >= 33) {
+                c.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                c.registerReceiver(r, filter)
+            }
             receiver = r
             Diag.log("screen", "屏幕状态监听已启动")
         }.onFailure {

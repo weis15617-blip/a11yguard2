@@ -206,6 +206,10 @@ object Triggers {
     fun switchReader(ctx: Context, target: String, source: String) {
         if (target.isEmpty()) return
         Thread {
+          // 裸线程必须自己兜异常（2026-12-09 稳定性体检）：
+          // 这里一旦抛出去，默认处理器直接杀进程 → 用户失声，
+          // 且 Diag 一行都不会留。
+          try {
             val normTarget = SvcRepo.normalize(target)
             // 附加服务不参与互斥 —— 它们必须和主读屏同时运行
             // 用户原话：「天坦和心智无障碍手机助手，它们的辅助服务和主服务
@@ -221,13 +225,17 @@ object Triggers {
             // 这个是不正常的」。
             SvcRepo.invalidateAll()
 
-            val allReaders = SvcRepo.all(ctx)
-                .filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }
-                .map { SvcRepo.normalize(it.comp) }
+            // 这里原本用 SvcRepo.all(ctx) 算「需关闭几个」，
+            // 但结果**只用于下面那一行日志**（真正关闭由 ReaderGate.enforce 负责）。
+            // all() 一次要 90+ 次 IPC + 44 次图标解码，为了打一条日志不值得
+            // （2026-12-09 稳定性体检）。enabledComps 只要 1 次 Secure 读取，
+            // 算出来的「其他读屏个数」与 all() 口径一致。
+            val otherReaders = SvcRepo.enabledComps(ctx)
+                .filter { AssistantBridge.isScreenReaderComp(it) }
                 .filter { it != normTarget && it !in companions }
 
             val targetLabel = SvcRepo.labelOf(ctx, target)
-            Diag.log(source, "switchReader target=$normTarget 需关闭 ${allReaders.size} 个其他读屏")
+            Diag.log(source, "switchReader target=$normTarget 需关闭 ${otherReaders.size} 个其他读屏")
 
             // ① 先开目标。开不起来就中止 —— 不能把用户唯一的读屏关掉。
             val openRes = ToggleRouter.toggle(ctx, target, true)
@@ -238,28 +246,40 @@ object Triggers {
                 return@Thread
             }
 
-            // ② 再关其他读屏
+            // ══════════════════════════════════════════════════════════
+            // ② 先确认目标真的绑上了，再关其他读屏（2026-12-09）
+            // ══════════════════════════════════════════════════════════
             //
-            // 重新读一次实时状态：open 成功后 SvcRepo 已被 ToggleRouter
-            // invalidate，但为保险起见这里再显式刷一次，并按最新状态重算
-            // 要关的列表 —— 避免「算的时候还没开、关的时候已经变了」。
-            SvcRepo.invalidateAll()
-            val readersNow = SvcRepo.all(ctx)
-                .filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }
-                .map { SvcRepo.normalize(it.comp) }
-                .filter { it != normTarget && it !in companions }
+            // 原实现是「toggle 返回 ok 就直接 enforce」。
+            // 但 toggle 的 ok 只代表 settings 写进去了、or 服务被系统接受，
+            // **不代表无障碍服务真的绑定成功**。目标被系统标记 Crashed、
+            // 被省电策略拦下、组件损坏时，结果就是：
+            //   settings 里只剩它，但它没连上 → 用户手上一个读屏都没有。
+            //
+            // 这与 Triggers.rotateReader 里已有的处理保持一致
+            // （那里注释写明「绑上了才关别的」）。快捷键/长按菜单走的是本函数，
+            // 是使用频率最高的一条路径，不能比轮询更脆。
+            val bound = runCatching { ReaderSwitchGuard.waitBound(ctx, target, 5_000L) }
+                .getOrDefault(false)
+            if (!bound) {
+                Diag.log(source, "switchReader 警告：$normTarget 未绑定，不关其他读屏")
+                // 不调 enforce：用户原来的读屏自始至终没被碰过，
+                // 最多只是「按了没反应」，不会「按了之后彻底没声音」。
+                ReaderSwitchGuard.announce(ctx, targetLabel + " 没有启动成功，已保留原来的读屏")
+                return@Thread
+            }
 
-            var closed = 0
-            for (other in readersNow) {
-                val r = ToggleRouter.toggle(ctx, other, false)
-                AppSettings.bumpToggleStat(ctx, r)
-                if (r.ok) closed++
-                Diag.log(source, "switchReader close $other ${r.logLine()}")
-            }
-            if (readersNow.size != allReaders.size) {
-                Diag.log(source, "switchReader 重算：初算 ${allReaders.size} 个，实际 ${readersNow.size} 个")
-            }
-            Diag.log(source, "switchReader done：$targetLabel 已开启，关闭 $closed 个")
+            // ③ 统一走 ReaderGate 关闭其他读屏（2026-12-09）
+            //
+            // 原来的循环走 ToggleRouter.toggle → LockLogic.denyClose，
+            // 加锁读屏拒绝被关 → 快捷键切换后两个读屏并存。
+            // 加锁语义是「防系统杀」，不能凌驾于「用户切换」。
+            // ReaderGate 同时会关掉旧读屏的伴生服务（旧包族全清）。
+            ReaderGate.enforce(ctx, normTarget, source)
+            Diag.log(source, "switchReader done：$targetLabel 已开启（互斥由 ReaderGate 保证）")
+          } catch (t: Throwable) {
+            Diag.log(source, "switchReader 异常：" + t.javaClass.simpleName + " " + t.message)
+          }
         }.start()
     }
 
@@ -304,10 +324,12 @@ object Triggers {
             SvcRepo.invalidateAll()
 
             // 当前开着的是哪个
-            val enabledSet = SvcRepo.all(ctx)
-                .filter { it.enabled }
-                .map { SvcRepo.normalize(it.comp) }
-                .toSet()
+            //
+            // 2026-12-09 稳定性体检：原来走 SvcRepo.all()（78 次 IPC + 44 次
+            // 图标解码），只为了拿一个「已启用组件集合」——这个集合
+            // SvcRepo.enabledComps() 一次 Settings.Secure 读取就能给，
+            // 而且直接就是 normalize 过的，连 map 都省了。
+            val enabledSet = SvcRepo.enabledComps(ctx)
 
             val current = list.firstOrNull { it in enabledSet }
                 ?: AppSettings.rotateLast(ctx).takeIf { it.isNotEmpty() }?.let { SvcRepo.normalize(it) }
@@ -385,42 +407,31 @@ object Triggers {
             //
             // 为什么需要：紧接着要「关其他读屏」，如果目标还没绑上就关别的，
             // 中间会有短暂的空窗（所有读屏都关着），用户完全失声。
-            runCatching { ReaderSwitchGuard.waitBound(ctx, next, 2_500L) }
-
-            // 关列表里其他开着的
-            for (other in list) {
-                if (other == next) continue
-                if (other !in enabledSet) continue
-                val r = ToggleRouter.toggle(ctx, other, false)
-                AppSettings.bumpToggleStat(ctx, r)
-                Diag.log(source, "rotate close $other ok=${r.ok}")
-            }
-
-            // 也关掉列表外的读屏（保证同时只有一个读屏）
-            // 但附加服务要保留 —— 它们必须和主读屏同时运行
-            val companions = AppSettings.companionList(ctx)
-                .map { SvcRepo.normalize(it) }.toSet()
-            SvcRepo.invalidateAll()
-            for (other in SvcRepo.all(ctx).filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }) {
-                val norm = SvcRepo.normalize(other.comp)
-                if (norm == next || norm in list || norm in companions) continue
-                val r = ToggleRouter.toggle(ctx, norm, false)
-                AppSettings.bumpToggleStat(ctx, r)
-                Diag.log(source, "rotate close 列表外 $norm ok=${r.ok}")
-            }
-
-            AppSettings.setRotateLast(ctx, next)
-
-            // ══ 切换后确认 + 语音播报（2026-12-09 新增）══
             //
-            // 盲人按了手势，必须知道「切到了哪个、成功没有」。
-            // 新读屏起来要 1-3 秒，这期间没有任何声音，
-            // 用户容易重复按 → 又切回去了。
+            // ══ 只等一次，把两次等待合并（2026-12-09 稳定性体检）══
             //
-            // 用独立 TTS 播报：切换过程中读屏是断的，
-            // 只有系统 TTS 引擎能保证用户听到。
-            val bound = ReaderSwitchGuard.waitBound(ctx, next, 3000L)
+            // 原来这里是「先 waitBound 2.5 秒，enforce，再 waitBound 3 秒」，
+            // 两段串行，最坏 5.5 秒。而第二次 waitBound 判的绑定状态和第一次
+            // 完全一样——中间只隔了一次 enforce（关掉别的读屏），
+            // 关别人的动作本身不会让 next 变「已绑定」。
+            //
+            // 所以合成一次 5 秒等待：等到了就立刻往下走（通常 1-2 秒），
+            // 等不到也把 5 秒用完再判定，总时长上限不变，但成功路径快了一半。
+            val bound = ReaderSwitchGuard.waitBound(ctx, next, 5_000L)
+
+            // ══ 绑上了才关别的（2026-12-09 稳定性体检）══
+            //
+            // 原逻辑无论 next 有没有绑上都先 enforce（关掉其它读屏），
+            // 之后发现没绑上再回滚把旧读屏开回来。
+            // 于是失败路径变成「关掉 → 等 3 秒 → 再开回来」，
+            // 中间那段所有读屏都关着，用户完全失声，而且做了两倍的无用功。
+            //
+            // 现在没绑上就一个都不关，直接走下面的回滚分支：
+            // 旧读屏自始至终没被碰过，用户最多只是「按了没反应」，
+            // 不会出现「按了之后彻底没声音」。
             if (bound) {
+                runCatching { ReaderGate.enforce(ctx, next, source) }
+                AppSettings.setRotateLast(ctx, next)
                 Diag.log(source, "rotate done -> " + nextLabel + " 已绑定")
                 ReaderSwitchGuard.announce(ctx, "已切到 " + nextLabel)
             } else {

@@ -1,4 +1,4 @@
-package com.merin.a11yguard2
+﻿package com.merin.a11yguard2
 
 import android.content.Context
 
@@ -72,9 +72,22 @@ object ToggleRouter {
      * 而那个框只有无障碍服务能自动点掉（读屏会拦截 ACTION_CLICK）。
      * 所以这里统一在后台线程等一会儿再确认，不影响主流程耗时。
      */
-    fun toggle(ctx: Context, comp: String, want: Boolean): ToggleResult {
+    /**
+     * @param bypassLock 读屏互斥专用：加锁挡不住「切走」。
+     *   加锁语义 = 防系统杀/防误关；用户切换到别的读屏时，
+     *   加锁读屏必须让位（否则两个读屏并存冲突）。
+     *   只允许 ReaderGate.enforce 这一处传 true。
+     */
+    fun toggle(
+        ctx: Context,
+        comp: String,
+        want: Boolean,
+        bypassLock: Boolean = false
+    ): ToggleResult {
         // 加锁 = 硬拒绝关闭：任何入口（UI / 自检 / 复活）都不能走到写 secure settings 这一步
-        if (LockLogic.denyClose(comp, want, AppSettings.lockedComps(ctx))) {
+        if (!bypassLock &&
+            LockLogic.denyClose(comp, want, AppSettings.lockedComps(ctx))
+        ) {
             val res = ToggleResult(
                 "locked", comp, false, false, false,
                 LockLogic.DENY_MSG
@@ -82,6 +95,20 @@ object ToggleRouter {
             Diag.log("lock", "deny close target=${SvcRepo.normalize(comp)} via=router")
             return res
         }
+        // ══ 冷启动保证（2026-12-09）══
+        //
+        // 用户反馈：切换读屏后功能不稳定（手势失效、粘手），
+        // 必须手动重启那个读屏才恢复。
+        //
+        // 根因：进程活着但服务未启用时，重新启用 = 温重绑，
+        // 坏状态的进程被原样绑回来。先杀进程再开 = 冷启动。
+        if (want && ReaderGate.killIfStale(ctx, comp)) {
+            // 杀进程是异步的，等系统回收完再开，
+            // 否则新绑定可能又进了还没死透的老进程
+            android.os.SystemClock.sleep(400L)
+            SvcRepo.invalidateAll()
+        }
+
         val order = RouteLogic.order(
             mode(ctx), shizukuStatus(ctx), tapAvailable(), secureAvailable(ctx), rootCache
         )
@@ -100,6 +127,26 @@ object ToggleRouter {
             if (res.ok) {
                 // 无障碍状态变了 → 让服务列表缓存失效（避免拍到旧数据）
                 SvcRepo.invalidateAll()
+
+                // ══ 关闭后清残留进程（2026-12-09）══
+                //
+                // 用户反馈：「切换服务切回来，图片软件就不太好用了，
+                //   杀死的不够彻底，软杀以后没有完全静止」。
+                //
+                // 只解绑不杀 → 旧读屏进程还活着（温进程），里面的
+                // 手势拦截/点击状态是坏的。下次再开会被系统绑回同一个
+                // 进程 = 温重绑 = 状态没重置。
+                //
+                // 放在这里而不是各调用点：关闭读屏的入口有 6 个
+                // （服务卡、快捷键、轮询、绑定切换、静默、enforce），
+                // 逐个加必然漏。toggle 是所有路径的唯一出口。
+                //
+                // killIfStale 的前置条件是「服务未启用」，此刻刚好满足。
+                if (!want && AssistantBridge.isScreenReaderComp(comp)) {
+                    val killed = ReaderGate.killIfStale(ctx, comp)
+                    Diag.log("route", "close 后清残留 $comp killed=$killed")
+                }
+
                 confirmAfterToggle(ctx, want)
                 return res
             }

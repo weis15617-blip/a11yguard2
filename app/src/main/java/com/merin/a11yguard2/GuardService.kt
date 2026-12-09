@@ -171,6 +171,9 @@ class GuardService : Service() {
         // 停止屏幕状态监听
         runCatching { ScreenStateWatcher.stop() }
         handler.removeCallbacks(tick)
+        // 未执行的卡死探针也要撤掉：它持有 this@GuardService，
+        // service 已经停止还被主线程队列拖着，是泄漏也是误诊断来源。
+        handler.removeCallbacks(stuckProbe)
         BackTapRuntime.release(this, BackTapRuntime.OWNER_FGS)
         observer?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         observer = null
@@ -246,6 +249,36 @@ class GuardService : Service() {
         }
     }
 
+    /**
+     * settings 变化后延迟 3 秒的「查卡死」任务。
+     *
+     * ══════════════════════════════════════════════════════════════════
+     * 为什么要留一个固定引用（2026-12-09 稳定性体检）
+     * ══════════════════════════════════════════════════════════════════
+     *
+     * 原来每次都 `handler.postDelayed({ ... }, 3000L)` 新建一个匿名 Runnable，
+     * 无法取消。而 settings 变化的来源极密：我们自己每次 toggle 都会写
+     * `enabled_accessibility_services`（ToggleRouter 一轮路由就是好几次写），
+     * 于是「一次切换」能在 3 秒内堆出十几个待执行任务。
+     *
+     * 后果：
+     *   · 3 秒后十几个 healIfStuck 挤在同一时刻执行，每个都要读
+     *     Settings.Secure + getEnabledAccessibilityServiceList，
+     *     而 healIfStuck 内部还会 `putString("")` → `sleep(250)` → 写回，
+     *     十几个并发写同一条系统设置 → 触发 ColorOS 的无障碍弹窗风暴。
+     *   · 每个任务都持有 GuardService 引用，service 停掉后仍排在主线程队列里。
+     *
+     * 改成：只保留最新一个，重复的事件把旧的取消掉。
+     * 语义也更对 —— 我们关心的是「最后一次变化之后 3 秒」的状态。
+     */
+    private val stuckProbe = Runnable {
+        runCatching {
+            if (StuckServiceRepair.healIfStuck(this@GuardService)) {
+                Diag.log("stuck", "settings-change 触发强制重绑")
+            }
+        }
+    }
+
     private fun observe() {
         if (observer != null) return
         val o = object : ContentObserver(Handler(Looper.getMainLooper())) {
@@ -257,13 +290,10 @@ class GuardService : Service() {
                 // settings 变化后系统会自己尝试绑定，给它 3 秒。
                 // 3 秒后仍未绑定的，才判定为「被标记 Crashed 拒绝重绑」。
                 // 这样不用等 30 分钟轮询，事件一到就能发现。
-                handler.postDelayed({
-                    runCatching {
-                        if (StuckServiceRepair.healIfStuck(this@GuardService)) {
-                            Diag.log("stuck", "settings-change 触发强制重绑")
-                        }
-                    }
-                }, 3000L)
+                //
+                // 先移除上一个未执行的探针，只留最新一次（见 stuckProbe 注释）。
+                handler.removeCallbacks(stuckProbe)
+                handler.postDelayed(stuckProbe, 3000L)
                 assess()
             }
         }
@@ -462,6 +492,13 @@ class GuardService : Service() {
         // （实测 30 分钟内把失败数从 89 刷到 447，同时让系统反复重绑、把服务标记成 crashed）。
         // 失败次数越多，下次尝试间隔越长，最多 5 分钟。
         val now = SystemClock.uptimeMillis()
+        // 读屏唯一性（2026-12-09）：另一个读屏在跑时不拉这个回来。
+        // 用户已切走它，守护复活它 = 制造双读屏冲突。
+        if (AssistantBridge.isScreenReaderComp(comp) && !ReaderGate.soleGuardOk(this, comp)) {
+            Diag.log("fgs", "跳过拉活 $comp：已有其他读屏在跑（读屏互斥）")
+            return false
+        }
+
         val failCount = consecutiveFails[comp] ?: 0
         if (failCount > 0) {
             val backoff = minOf(BACKOFF_BASE_MS shl (failCount - 1), BACKOFF_MAX_MS)
@@ -637,12 +674,27 @@ class GuardService : Service() {
         }.start()
     }
 
+    // ══ 状态表：必须是线程安全的（2026-12-09 稳定性体检）══
+    //
+    // 这四个表的读写发生在两个线程上：
+    //   · 主线程：assess() 里 filter 阶段读 lastRepairAt 并回写
+    //   · 修复线程：assess() 起的 Thread 里，restoreOne() 读 lastTryAt /
+    //     consecutiveFails / lastSettingsWriteAt 并回写
+    //   · 另加 ContentObserver 回调（主线程）也会走 assess()
+    //
+    // 原来只有 lastSettingsWriteAt 是 ConcurrentHashMap，另外三个是裸 HashMap。
+    // 两个线程同时 put 一个 HashMap 会丢更新，极端情况还会死循环
+    // （Java 8 之前的链表成环；Java 8+ 改成红黑树后是丢数据）。
+    // 丢更新在这里的后果是「退避计数不涨」→ 一直用 10 秒基数重试，
+    // 正好造成注释里记录过的那次「30 分钟失败数 89 → 447」的修复风暴。
+    //
+    // 统一换成 ConcurrentHashMap：读多写少，锁粒度小，代价可忽略。
     /** 每个目标上次真正执行修复的时刻，用于节流 */
-    private val lastRepairAt = HashMap<String, Long>()
+    private val lastRepairAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** 每个目标的连续失败次数，用于指数退避 */
-    private val consecutiveFails = HashMap<String, Int>()
-    private val lastTryAt = HashMap<String, Long>()
+    private val consecutiveFails = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val lastTryAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** 上次写入 settings 的时刻（用于冷却，防止 ColorOS 竞态下的重复写）。 */
     private val lastSettingsWriteAt = java.util.concurrent.ConcurrentHashMap<String, Long>()

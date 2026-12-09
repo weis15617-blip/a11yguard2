@@ -179,11 +179,11 @@ object TalkBackPlace {
                 return
             }
 
-            SvcRepo.invalidateAll()
-            val enabled = SvcRepo.all(ctx)
-                .filter { it.enabled }
-                .map { SvcRepo.normalize(it.comp) }
-                .toSet()
+            // 2026-12-09 稳定性体检：这条路径由占位开关直接调用，
+            // 原来走 SvcRepo.all()（78 次 IPC + 44 次图标解码）只为拿
+            // 「已启用集合」，而 enabledComps() 一次 Secure 读取即可，
+            // 且本身返回的就是 normalize 过的 Set。
+            val enabled = SvcRepo.enabledComps(ctx)
 
             val realTb = SvcRepo.normalize(TB_COMP)
             if (realTb !in enabled) {

@@ -29,20 +29,34 @@ object AppSettings {
         p(ctx).edit().putBoolean("assistant_bridge_on", on).apply()
     }
 
+    // ══ 助手包列表缓存（2026-12-09 稳定性体检）══
+    //
+    // 为什么必须缓存：discoverAssistantPkgs 每次要发 4 次 IPC
+    // （queryIntentActivities ×2 + Settings.Secure.getString + 补已知表），
+    // 而 assistantPkgs 被 onAccessibilityEvent 的【每一条事件】调用。
+    // 实测事件每秒几十条 → 主线程每秒上百次跨进程查询 + 上百次字符串 split。
+    // 这是「无障碍服务卡顿 / 输入掉帧」的根源之一。
+    //
+    // 缓存 60 秒：助手列表几乎不变；用户改设置时由 setAssistantPkgsRaw 主动失效。
+    @Volatile
+    private var pkgsCache: List<String>? = null
+    @Volatile
+    private var pkgsCacheAt = 0L
+    private const val PKGS_TTL_MS = 60_000L
+
     /**
      * 监听的助手包名（换行分隔，用户可改）。空 = 用动态扫描结果。
      *
      * 动态扫描会查本机真正响应 ACTION_ASSIST / ACTION_VOICE_COMMAND 的应用，
      * 再补上已知包名表。这样不用猜厂商包名，换机型也能用。
      */
-    fun assistantPkgsRaw(ctx: Context): String {
-        val saved = p(ctx).getString("assistant_pkgs", "").orEmpty()
-        if (saved.isNotEmpty()) return saved
-        return runCatching {
-            AssistantBridge.discoverAssistantPkgs(ctx).joinToString("\n")
-        }.getOrElse {
-            AssistantBridge.KNOWN_ASSISTANT_PKGS.joinToString("\n")
-        }
+    fun assistantPkgsRaw(ctx: Context): String = assistantPkgs(ctx).joinToString("\n")
+
+    /** 设置变更后让缓存失效（否则改了助手列表 60 秒内不生效）。 */
+    fun invalidateAssistantPkgsCache() {
+        pkgsCache = null
+        pkgsCacheAt = 0L
+        Diag.log("assist", "助手包列表缓存失效")
     }
 
     // ══════════ 助手显示名（别名）══════════
@@ -73,10 +87,30 @@ object AppSettings {
 
         fun setAssistantPkgsRaw(ctx: Context, raw: String) {
         p(ctx).edit().putString("assistant_pkgs", raw).commit()
+        invalidateAssistantPkgsCache()
     }
 
-    fun assistantPkgs(ctx: Context): List<String> =
-        assistantPkgsRaw(ctx).lines().map { it.trim() }.filter { it.isNotEmpty() }
+    /**
+     * 热路径：onAccessibilityEvent 每条事件都会调它，必须极快。
+     *
+     * 两级短路：
+     *   ① 用户配过（assistant_pkgs 非空）→ 直接 split 那个短字符串（纯内存）
+     *   ② 没配过 → 走 60 秒缓存的动态扫描结果
+     */
+    fun assistantPkgs(ctx: Context): List<String> {
+        val saved = p(ctx).getString("assistant_pkgs", "").orEmpty()
+        if (saved.isNotEmpty()) {
+            return saved.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        }
+        pkgsCache?.let {
+            if (System.currentTimeMillis() - pkgsCacheAt < PKGS_TTL_MS) return it
+        }
+        val list = runCatching { AssistantBridge.discoverAssistantPkgs(ctx) }
+            .getOrElse { AssistantBridge.KNOWN_ASSISTANT_PKGS }
+        pkgsCache = list
+        pkgsCacheAt = System.currentTimeMillis()
+        return list
+    }
 
     /**
      * 语音关键词表。格式：「关键词|动作」每行一条。
@@ -166,6 +200,16 @@ object AppSettings {
             Diag.log("voice", "已为 ${generated.lines().size / 2} 个服务自动生成关键词")
             return generated
         }
+        // 2026-12-09 稳定性体检：生成结果为空时原来**什么都不保存**，
+        // 于是下一次调用又走一遍生成 —— 而生成要调 SvcRepo.all()
+        // （78 次 IPC + 44 次图标解码）。这个函数被 AssistantBridge
+        // 的主线程匹配路径每条语音文本调一次，等于每一帧都在扫全表。
+        // 手机上一个无障碍服务都没有（或全被过滤）时就会稳定复现 ANR。
+        // 现在把兜底值也落盘，保证「只生成一次」这个语义真的成立。
+        runCatching {
+            p(ctx).edit().putString("voice_keywords", DEFAULT_VOICE_KEYWORDS).apply()
+        }
+        Diag.log("voice", "未生成任何关键词，已落盘兜底值（避免反复全表扫描）")
         return DEFAULT_VOICE_KEYWORDS
     }
 
