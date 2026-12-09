@@ -147,10 +147,16 @@ class GuardService : Service() {
             else -> {
                 healReason = "app-start"
                 startOnceIfNeeded()
+                // 用户打开 App = 明确意图，除了补缺失还要查卡死
+                handler.postDelayed({
+                    runCatching { StuckServiceRepair.healIfStuck(this@GuardService) }
+                }, 2000L)
             }
         }
         scheduleTick()
         Keepalive.scheduleCheck(this)
+        // 启动独立守护进程（幂等）
+        DaemonService.start(this)
         return START_STICKY
     }
 
@@ -192,6 +198,9 @@ class GuardService : Service() {
                 "flag=$flag coreOk=$coreOk boundGuard=$boundGuard boundTap=$boundTap list=${has.sorted()}"
             )
             val ok = repairMissingSync()
+            // ── 补完缺失项后，再查卡死 ──
+            // SelfHeal 只处理「settings 里没有」；卡死是「有但绑不上」。
+            runCatching { StuckServiceRepair.healIfStuck(this) }
             AppSettings.markHeal(this, "selfcheck", if (ok) "成功" else "部分失败")
             Diag.log("selfcheck", "repair=$ok")
         }.start()
@@ -243,6 +252,18 @@ class GuardService : Service() {
             override fun onChange(selfChange: Boolean) {
                 Diag.log("fgs", "settings 变化 → 评估")
                 healReason = "settings-change"
+                // ── 事件驱动查卡死 ──
+                //
+                // settings 变化后系统会自己尝试绑定，给它 3 秒。
+                // 3 秒后仍未绑定的，才判定为「被标记 Crashed 拒绝重绑」。
+                // 这样不用等 30 分钟轮询，事件一到就能发现。
+                handler.postDelayed({
+                    runCatching {
+                        if (StuckServiceRepair.healIfStuck(this@GuardService)) {
+                            Diag.log("stuck", "settings-change 触发强制重绑")
+                        }
+                    }
+                }, 3000L)
                 assess()
             }
         }
@@ -465,23 +486,56 @@ class GuardService : Service() {
         }.getOrNull().orEmpty()
 
         if (SvcRepo.isInSettings(rawNow, comp)) {
+            // ══ 加锁服务特殊处理（2026-12-09）══
+            //
+            // 用户反馈：「加了锁以后崩溃以后保护的时间有点长，拉活速度慢」
+            //
+            // 原来的逻辑：settings 里有这个字符串就跳过，等系统自己绑定。
+            // 这对普通服务合理（系统确实会绑）。
+            //
+            // 但加锁服务被 ColorOS 关掉后，字符串**还在**，
+            // 而系统已经把组件拉进 Crashed 黑名单，永远不会再绑。
+            // 于是这里每次都「跳过」，加锁服务永久失效。
+            //
+            // 现在：加锁服务如果「字符串在但未绑定」超过宽限期，
+            // 直接交给 StuckServiceRepair 做强制重绑（清空再写回，
+            // 能同时清掉 Crashed 标记）。
+            val isLocked = LockLogic.isLocked(comp, AppSettings.lockedComps(this))
+            if (isLocked) {
+                val boundNow = StuckServiceRepair.isBoundNow(this, comp)
+                if (!boundNow) {
+                    Diag.log(
+                        "fgs",
+                        "加锁服务 $comp 在 settings 里但未绑定 → 强制重绑"
+                    )
+                    val ok = runCatching {
+                        StuckServiceRepair.forceRebind(this, "fgs_locked")
+                    }.getOrDefault(false)
+                    Diag.log("fgs", "加锁服务强制重绑结果=" + ok)
+                    return ok
+                }
+            }
             Diag.log("fgs", "跳过修复 $comp（settings 里已存在，等服务自己绑定）")
             return false
         }
 
-        // ══ 写入冷却：同一服务 10 分钟内最多写一次 ══
+        // ══ 写入冷却 ══
         //
         // 为什么需要：ColorOS 的 FraudBehaviorDetectManager 会在我们写入后
         // 立即改动设置制造竞态（实测 11:19:15 判定已存在、21 秒后判定缺失）。
         // 冷却期内的重复写入除了弹框没有任何效果，必须挡掉。
+        //
+        // 加锁服务用短冷却：它被关掉后必须尽快恢复，
+        // 10 分钟对「用户明确要求一直开着」的服务是不可接受的。
         val lastWrite = lastSettingsWriteAt[comp] ?: 0L
-        val cooldownMs = 10 * 60 * 1000L
+        val isLockedComp = LockLogic.isLocked(comp, AppSettings.lockedComps(this))
+        val cooldownMs = if (isLockedComp) 20_000L else 10 * 60 * 1000L
         if (now - lastWrite < cooldownMs) {
             Diag.log(
                 "fgs",
                 "冷却中，跳过写 settings $comp（距上次 ${
                     (now - lastWrite) / 1000
-                } 秒，冷却 ${cooldownMs / 1000} 秒）"
+                } 秒，冷却 ${cooldownMs / 1000} 秒，加锁=$isLockedComp）"
             )
             return false
         }

@@ -13,6 +13,8 @@ class BootReceiver : BroadcastReceiver() {
         SvcRepo.prefs(context).edit().remove("check_armed_at").apply()
         Keepalive.scheduleBootOnce(context)
         Keepalive.scheduleCheck(context)
+        // 启动独立守护进程（对标系统 mms_service 架构）
+        DaemonService.start(context)
         // 占位开关跨重启保持：Settings 本身会持久化，这里只处理被系统/设置页清掉的情况
         if (TalkBackPlace.isOn(context)) {
             Thread { TalkBackPlace.reconcile(context, "boot") }.start()

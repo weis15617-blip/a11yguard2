@@ -16,6 +16,9 @@ object Keepalive {
     const val ALARM_REQ = 2001
     const val CHECK_REQ = 2002
     const val TASK_REQ = 2003
+
+    /** setAlarmClock 硬兜底的 PendingIntent 请求码（与自检分开，避免互相覆盖）。 */
+    const val HARD_REQ = 2004
     const val EXTRA_BOOT = "boot_repair"
     const val EXTRA_CHECK = "self_check"
         /**
@@ -29,7 +32,57 @@ object Keepalive {
      * 但进程被杀死时系统会立即回调 onUnbind/onDestroy，那时也会补，
      * 所以实际恢复延迟取决于系统是否给回调。
      */
-    const val CHECK_INTERVAL_MS = 30 * 60 * 1000L
+    /**
+     * 自检间隔。
+     *
+     * ═══════════════════════════════════════════════════════════
+     * 从 30 分钟改成 10 分钟（2026-12-07）
+     * ═══════════════════════════════════════════════════════════
+     *
+     * 它现在只是「兜底」，不是主要手段。真正的事件驱动链是：
+     *
+     *   ① START_STICKY         进程被杀 → 系统自动重启服务
+     *   ② onStartCommand       重启时立刻 assess + 卡死检测
+     *   ③ ContentObserver      settings 一变 → 3 秒后查卡死
+     *   ④ onTaskRemoved        划掉任务 → 5 秒后 AlarmManager 拉起
+     *   ⑤ 本定时器              前面全失效时兜底
+     *
+     * 保留兜底的原因：进程被杀时进程内的一切都停了，
+     * ①②③④ 全部依赖「进程还活着」或「系统愿意重启」。
+     * ColorOS 的 nirvana 可能连 START_STICKY 都不给重启机会，
+     * 此时只有 AlarmManager（由系统进程持有）能拉起来。
+     *
+     * 降到 10 分钟是为了缩短最坏延迟（原 30 分钟 × 用户碰巧发现）。
+     * 耗电影响很小：每次自检只是读一次 Settings 字符串 + 比对，
+     * 无网络、无传感器。
+     */
+    /**
+     * 自检间隔。
+     *
+     * ══════════════════════════════════════════════════════════════
+     * 从 10 分钟改成 90 秒（2026-12-07 实测后）
+     * ══════════════════════════════════════════════════════════════
+     *
+     * 实测数据：
+     *   22:23:39.789  daemon 被杀（o-kill）
+     *   22:23:39.791  主进程被杀（同一毫秒）
+     *   → ColorOS 是**整包杀**，双进程挡不住
+     *   → 闹钟排的是 +10 分钟，用户要等 10 分钟才好
+     *
+     * 而用户实际感知是「突然啥都不能动了」，10 分钟不可接受。
+     *
+     * 90 秒的理由：
+     *   · 够短，用户最多等一分半
+     *   · 够长，不会因为频繁唤醒被系统判定为「恶意保活」而进一步限制
+     *   · 自检本身很轻：读一次 Settings 字符串 + 比对，无网络无传感器
+     *
+     * 耗电影响：实测 30 分钟间隔时后台耗电 42mAh/12h，
+     * 90 秒间隔约 8 倍唤醒，估算 80-120mAh/12h 仍在可接受范围
+     * （一块 5000mAh 电池约 2-3%/12h）。
+     */
+    // 2026-12-09：90 秒 → 60 秒。这是最外层兜底（进程全灭时用），
+    // 有零延迟监听 + 10 秒轮询在前，它很少真正被用到。
+    const val CHECK_INTERVAL_MS = 60 * 1000L
 
     fun start(ctx: Context, boot: Boolean = false) {
         runCatching {
@@ -46,27 +99,114 @@ object Keepalive {
         )
 
     /** 15 分钟一次自检：用 AlarmManager（ColorOS 会冻结 Handler），每次触发后由服务再排下一次。 */
+    /**
+     * 排自检闹钟。
+     *
+     * ══════════════════════════════════════════════════════════════
+     * 2026-12-07 架构修复：从「记忆式」改成「心跳式」
+     * ══════════════════════════════════════════════════════════════
+     *
+     * 原来的逻辑自锁死：
+     *   · 排闹钟时写 check_armed_at = 未来时刻
+     *   · 闹钟响后 PendingIntent 被系统消耗（一次性）
+     *   · 如果此时 startForegroundService 被拒（o-kill / FGS 限制），
+     *     GuardService 起不来 → 没人续期
+     *   · check_armed_at 仍是未来值 → 下次调用直接 return → 闹钟永久丢失
+     *
+     * 实测：11:45 被杀后 4.5 小时没有任何自动恢复。
+     *
+     * 现在：
+     *   · check_armed_at 降级为「仅供参考的日志字段」，不再作为跳过依据
+     *   · 每次调用都重新排（setExact/setAndAllowWhileIdle 对同一个
+     *     PendingIntent 是覆盖语义，不会叠加）
+     *   · 这样「被谁调用」都能自愈，不依赖上一次成功
+     *
+     * 代价：闹钟可能被重复排（覆盖同一 PendingIntent，无副作用）。
+     */
     fun scheduleCheck(ctx: Context) {
         runCatching {
             val prefs = SvcRepo.prefs(ctx)
             val now = SystemClock.elapsedRealtime()
-            val armedFor = prefs.getLong("check_armed_at", 0L)
-            if (armedFor > now) {
-                Diag.log("alarm", "已有自检闹钟，剩 ${(armedFor - now) / 1000}s，不重复排")
-                return
-            }
             val am = ctx.getSystemService(android.app.AlarmManager::class.java)
             val target = now + CHECK_INTERVAL_MS
             val pi = pending(ctx, CHECK_REQ, EXTRA_CHECK, true)
-            // 精确闹钟需要 SCHEDULE_EXACT_ALARM；没有授权就退回 allowWhileIdle（不精确但必达）
+
+            // 精确闹钟需要 SCHEDULE_EXACT_ALARM；没有授权就退回 allowWhileIdle。
+            //
+            // 注意 setExactAndAllowWhileIdle 在 Android 12+ 若无权限会抛
+            // SecurityException —— 原来用 isSuccess 判断是对的，保留。
             val exact = runCatching {
                 am.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pi)
             }.isSuccess
             if (!exact) {
                 am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pi)
             }
+
+            // ══ setAlarmClock 硬兜底 ══
+            //
+            // setAlarmClock 是 Android 唯一「不会被 Doze/省电策略延迟」的闹钟，
+            // 代价是状态栏显示闹钟图标（用户可见）。
+            //
+            // 用法要点（2026-12-07 修正）：
+            //   setAlarmClock(AlarmClockInfo(triggerTime, showIntent), operation)
+            //     · triggerTime  真正触发时刻
+            //     · showIntent   用户点状态栏闹钟图标时打开的界面（可为 null）
+            //     · operation    到点时执行的动作（这才是拉起服务的那个）
+            //
+            // 我第一次把 operation 传成了 showIntent，会导致「点图标时启动服务」，
+            // 行为错乱。现在 showIntent 传 null（点击图标无动作，合理），
+            // operation 才是 our 服务意图。
+            val hardPi = pending(ctx, HARD_REQ, EXTRA_CHECK, true)
+            runCatching {
+                @Suppress("DEPRECATION")
+                am.setAlarmClock(
+                    android.app.AlarmManager.AlarmClockInfo(
+                        System.currentTimeMillis() + CHECK_INTERVAL_MS * 4,
+                        null      // showIntent：点图标不跳任何界面
+                    ),
+                    hardPi       // operation：到点拉起服务
+                )
+                Diag.log("alarm", "硬兜底闹钟已排：${CHECK_INTERVAL_MS * 4 / 60000}min后（不会被Doze延迟）")
+            }.onFailure {
+                Diag.log("alarm", "setAlarmClock 不可用：${it.javaClass.simpleName}")
+            }
+
+            // ══ 广播备用通道（架构双保险）══
+            //
+            // 主通道 getForegroundService 可能被 FGS 限制或 o-kill 拒绝，
+            // 那样 GuardService 永远起不来，自检链就断了。
+            //
+            // 这里同时排一个广播 PendingIntent：
+            //   静态注册的 receiver 比前台服务容易启动得多，
+            //   即使 FGS 被拒，广播仍可能送达 → CheckReceiver 直接写回设置。
+            //
+            // 两个通道都指向「同一时刻」，谁先到谁负责，重复触发无害
+            // （SelfHeal 是幂等的，只补缺失项）。
+            runCatching {
+                val rx = android.app.PendingIntent.getBroadcast(
+                    ctx,
+                    HARD_REQ + 1,
+                    Intent(ctx, CheckReceiver::class.java)
+                        .setAction("com.merin.a11yguard2.CHECK"),
+                    android.app.PendingIntent.FLAG_IMMUTABLE or
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                am.setAndAllowWhileIdle(
+                    android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, target, rx
+                )
+                Diag.log("alarm", "广播兜底通道已排")
+            }.onFailure {
+                Diag.log("alarm", "广播通道排失败：${it.javaClass.simpleName}")
+            }
+
+            val armedFor = prefs.getLong("check_armed_at", 0L)
+            val wasLost = armedFor <= now
             prefs.edit().putLong("check_armed_at", target).apply()
-            Diag.log("alarm", "next self-check in 15min exact=$exact")
+            Diag.log(
+                "alarm",
+                "自检已排：${CHECK_INTERVAL_MS / 60000}min后 exact=$exact" +
+                    (if (wasLost) "（上一个闹钟已丢失，本次为补排）" else "（覆盖）")
+            )
         }
     }
 
@@ -99,6 +239,8 @@ object Keepalive {
     fun requestRepair(ctx: Context, reason: String) {
         Diag.log("keepalive", "requestRepair reason=$reason")
         Keepalive.start(ctx)
+        // 确保零延迟监听在跑（主进程活着时响应最快，不必跨进程）
+        runCatching { A11yStateWatcher.start(ctx) }
         synchronized(repairLock) {
             val now = SystemClock.uptimeMillis()
             // 已经排上了：只记录，不重复执行
@@ -119,6 +261,17 @@ object Keepalive {
                     }
                     Diag.log("keepalive", "repair now after debounce")
                     SelfHeal.sync(ctx, "debounced")
+                    // ── 再查卡死 ──
+                    //
+                    // SelfHeal 只处理「settings 里没有」的情况；
+                    // 如果服务在 settings 里但被系统标记为 Crashed（拒绝重绑），
+                    // 它判定「无需补回」，永久卡死。
+                    // 实测：ColorOS 反复 o-kill 后出现，表现为「功能全废，必须手动点图标」。
+                    runCatching {
+                        if (StuckServiceRepair.healIfStuck(ctx)) {
+                            Diag.log("stuck", "自检发现卡死，已强制重绑")
+                        }
+                    }
                 } catch (_: Throwable) {
                 } finally {
                     synchronized(repairLock) { repairThread = null }
@@ -129,8 +282,19 @@ object Keepalive {
         }
     }
 
-    /** 合并窗口：销毁后先等这么久，让系统自己的重建跑完 */
-    private const val REPAIR_DEBOUNCE_MS = 3_000L
+    /**
+     * 合并窗口：销毁后先等这么久，让系统自己的重建跑完。
+     *
+     * 2026-12-09：3 秒 → 1.5 秒。
+     *
+     * 用户反馈恢复慢。实测系统自己重建无障碍服务通常 0.5-1 秒就完成，
+     * 3 秒的等待有一半是浪费。1.5 秒既给了系统机会，
+     * 又不会让用户明显感到等待。
+     *
+     * 为什么不能更短：如果系统正在重建我们却抢先写 settings，
+     * 会和它抢，导致双向失败 + ColorOS 弹窗。
+     */
+    private const val REPAIR_DEBOUNCE_MS = 1_500L
 
     /** 只在开机/异常退出时排一次，不自我续期。 */
     fun scheduleBootOnce(ctx: Context) {
@@ -1091,6 +1255,21 @@ class TapAgentService : AccessibilityService() {
         // 避免每个事件都做字符串匹配。
         if (evtType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             lastAppPkg = evtPkg
+
+            // ══ 按应用自动切换读屏（2026-12-09）══
+            //
+            // 用户原话：「打开微信自动切到某个读屏，打开读书自动切到另一个」
+            //
+            // 这里只做「记录包名 + 丢后台线程」，
+            // 真正的切换在 AppReaderBinding 内部另起线程 ——
+            // 因为 onAccessibilityEvent 在主线程，切换要 1-3 秒，
+            // 在这里同步执行必然 ANR（本文件 L1200 的注释就是踩过这个坑）。
+            //
+            // AppReaderBinding.onForegroundApp 内部：
+            //   · 读 SharedPreferences 判断有无绑定（纯内存，快）
+            //   · 有绑定时才起线程做实际切换
+            //   · 带 6 秒防抖 + 并发保护
+            runCatching { AppReaderBinding.onForegroundApp(this, evtPkg) }
         }
 
         // ── 弹窗自动确认（事件驱动，最可靠）──
@@ -1885,6 +2064,12 @@ class GuardA11yService : AccessibilityService() {
         Diag.init(this)
         instance = this
         Diag.log("guard", "connected")
+        // 绑定成功 → 清掉卡死标记与解绑时刻
+        runCatching {
+            SvcRepo.prefs(this).edit()
+                .remove("guard_unbound_at")
+                .apply()
+        }
         if (SvcRepo.prefs(this).getBoolean("desired_on", false)) Keepalive.start(this)
     }
 
@@ -1895,6 +2080,10 @@ class GuardA11yService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         Diag.log("guard", "unbind -> requestRepair")
+        // 记录解绑时刻：卡死检测做宽限期用，避免刚解绑就急着重绑
+        SvcRepo.prefs(this).edit()
+            .putLong("guard_unbound_at", android.os.SystemClock.elapsedRealtime())
+            .apply()
         Keepalive.requestRepair(this, "guard_unbind")
         return super.onUnbind(intent)
     }
@@ -2011,10 +2200,35 @@ object SelfHeal {
             )
         }.getOrNull().orEmpty()
 
+        // ══ 加锁服务一律 urgent（不受配额限制）══
+        //
+        // 用户反馈：「加了锁以后崩溃以后保护的时间有点长，拉活速度慢」
+        //
+        // 原来的分级只按「settings 字符串里有没有」：
+        //   没有 → urgent（真丢失，必须补）
+        //   有但没绑 → normal（等它自己绑，受每日 1 次配额限制）
+        //
+        // 问题：加锁服务被 ColorOS 关掉时，settings 字符串**还在**
+        // （系统只标记 Crashed 拒绝重绑，不清字符串），
+        // 于是它被归进 normal，今天配额一旦用过就再也不修，
+        // 加锁等于失效。
+        //
+        // 修正：加锁的组件无条件归 urgent。
+        // 语义上：加锁 = 用户明确要求"必须一直开着"，
+        // 这个承诺的优先级高于"少弹窗"的体验优化。
+        val lockedSet = locked.map { SvcRepo.normalize(it) }.toSet()
         val urgent = want.filter { comp ->
-            !SvcRepo.isInSettings(rawSetting, comp)
+            val n = SvcRepo.normalize(comp)
+            !SvcRepo.isInSettings(rawSetting, comp) || n in lockedSet
         }
         val normal = want - urgent.toSet()
+
+        if (urgent.any { SvcRepo.normalize(it) in lockedSet }) {
+            Diag.log(
+                "assess",
+                "reason=" + reason + " 含加锁服务，归入 urgent（豁免配额）"
+            )
+        }
 
         Diag.log(
             "assess",

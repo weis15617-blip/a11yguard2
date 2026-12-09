@@ -25,6 +25,21 @@ object TalkBackPlace {
     const val TB_COMP =
         "com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService"
 
+    /**
+     * 占位开关是否开启。
+     *
+     * ══ 2026-12-09：默认关闭 ══
+     *
+     * 用户要求「把这个默认就给它关闭」。
+     *
+     * 默认 false 的意义：
+     *   · 新装用户不会被自动写入一条假的 TalkBack 条目
+     *   · 需要的人自己去开关里打开
+     *   · 避免「系统无障碍列表里莫名多一条 TalkBack」的困惑
+     *
+     * 已经开启过的用户不受影响（存在 prefs 里的是 true，
+     * 仍按用户的选择走，不会被我强制改掉）。
+     */
     fun isOn(ctx: Context): Boolean = SvcRepo.prefs(ctx).getBoolean(PREF, false)
 
     /** 只有能写系统设置的通道（直写授权 / Shizuku）才允许开启，保证关闭时一定撤得掉。 */
@@ -85,6 +100,24 @@ object TalkBackPlace {
         var shellOk = true
         var fakeOk = true
 
+        // ══ 与真 TalkBack 的冲突处理（2026-12-09 修正）══
+        //
+        // 上一版我让占位走完整的读屏互斥（关掉所有其他读屏），
+        // 实测后果：
+        //   1s 解说在 → 5s 占位 reconcile 回来了 → 6s 解说被删掉
+        //   用户开着的解说莫名其妙消失，看起来像"加锁失效"。
+        //
+        // 为什么错：占位是**假读屏**（空壳，不朗读、不接管触摸），
+        // 它和真实读屏（解说/天坦/心智）**不冲突**，可以共存：
+        //   用户用解说 + 占位开着 → 解说照常朗读，
+        //   占位只是让第三方检测以为 TalkBack 开着。
+        //
+        // 唯一真正冲突的是：装了**真 TalkBack**，此时占位制造同名重复。
+        // 那种情况只需要关掉真 TalkBack 那一条。
+        //
+        // 所以：占位不参与读屏互斥，只处理同名冲突。
+        if (on) closeSameNameRealTalkBack(ctx, reason)
+
         // 开启前先把组件启用，否则系统解析不到这个组件；关闭后按“是否仍在开启列表”决定是否禁用
         if (on) {
             setShellComponent(ctx, true)
@@ -119,6 +152,52 @@ object TalkBackPlace {
                 "list=${raw(ctx)}"
         )
         return ok
+    }
+
+    /**
+     * 只在「真 TalkBack 已启用」时把它关掉，避免同名重复。
+     *
+     * 为什么只处理这一个：
+     *   · 占位是假读屏（SHELL_COMP，空壳不朗读），
+     *     和 解说/天坦/心智 等真实读屏**不冲突**，可以共存
+     *   · 唯一冲突的是真 TalkBack —— 它们是同名服务，
+     *     系统无障碍列表里会出现两条 "TalkBack"，用户会以为开了两个读屏
+     *
+     * 所以：只关 TB_COMP（真 TalkBack），绝不碰其他读屏。
+     *
+     * ══ 2026-12-09 的血泪教训 ══
+     * 上一版这里写成了「关掉所有其他读屏」，实测导致：
+     *   用户开着解说 + 占位 → 占位 reconcile 时把解说删了
+     *   用户看到「加锁的解说莫名其妙消失」，误以为是加锁失效。
+     * 占位和真实读屏根本不冲突，不该动它们。
+     */
+    private fun closeSameNameRealTalkBack(ctx: Context, reason: String) {
+        runCatching {
+            // 真 TalkBack 没装 → 没有同名冲突，什么都不做
+            if (!talkBackInstalled(ctx)) {
+                Diag.log("tbplace", "无真 TalkBack，无需处理同名冲突 reason=" + reason)
+                return
+            }
+
+            SvcRepo.invalidateAll()
+            val enabled = SvcRepo.all(ctx)
+                .filter { it.enabled }
+                .map { SvcRepo.normalize(it.comp) }
+                .toSet()
+
+            val realTb = SvcRepo.normalize(TB_COMP)
+            if (realTb !in enabled) {
+                Diag.log("tbplace", "真 TalkBack 未启用，无冲突 reason=" + reason)
+                return
+            }
+
+            Diag.log("tbplace", "真 TalkBack 与占位同名 → 关闭真 TalkBack reason=" + reason)
+            val r = ToggleRouter.toggle(ctx, realTb, false)
+            Diag.log("tbplace", "关闭真 TalkBack -> " + r.logLine())
+            SvcRepo.invalidateAll()
+        }.onFailure {
+            Diag.log("tbplace", "同名冲突处理异常：" + it.javaClass.simpleName)
+        }
     }
 
     /**

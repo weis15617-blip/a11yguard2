@@ -1360,14 +1360,60 @@ fun hiddenSvcList(ctx: Context): List<String> {
      */
     fun rotateList(ctx: Context): List<String> {
         val raw = p(ctx).getString("rotate_readers", "") ?: ""
-        return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+        // ══ 过滤占位空壳（2026-12-09）══
+        //
+        // 用户要求：占位不该参与轮询。
+        //
+        // 为什么在读取处过滤而不是只在写入处过滤：
+        //   · 历史数据里可能已经存过占位（用户曾手动勾选过）
+        //   · 只过滤读取，能保证「存量脏数据」也立即失效
+        //
+        // 精确区分（两者包名不同，不会误伤）：
+        //   占位：com.merin.a11yguard2/com.google.android.marvin.talkback.TalkBackService
+        //   真货：com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService
+        return raw.split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .filter { !isPlaceholderComp(ctx, it) }
+    }
+
+    /**
+     * 这个组件是不是 TalkBack 占位空壳。
+     *
+     * 判据：包名是我们自己 + 类名是 marvin.talkback.TalkBackService。
+     *
+     * 为什么不用直接字符串相等：
+     *   SvcRepo.normalize 会把 "/.Cls" 展开成全限定名，
+     *   两种写法可能存进不同形式，用判据更稳。
+     *
+     * 注意：真 TalkBack 的包名是 com.google.android.marvin.talkback，
+     * 不是我们的包，所以不会被误判。
+     */
+    fun isPlaceholderComp(ctx: Context, comp: String): Boolean {
+        val n = SvcRepo.normalize(comp)
+        val pkg = n.substringBefore('/', "")
+        val cls = n.substringAfter('/', "")
+        return pkg == ctx.packageName &&
+            cls.endsWith("marvin.talkback.TalkBackService")
     }
 
     fun setRotateList(ctx: Context, list: List<String>) {
+        // ══ 写入时也过滤占位（2026-12-09 双保险）══
+        //
+        // 读取处已过滤，这里再过滤一次：
+        //   · 万一有代码路径绕过 rotateList 直接读原始存储
+        //   · 干净数据比「靠读取兜底」更可靠
+        //
+        // 真 TalkBack 不受影响：包名是 com.google.android.marvin.talkback，
+        // 不是我们的包，isPlaceholderComp 返回 false。
+        val cleaned = list.filter { !isPlaceholderComp(ctx, it) }
+        if (cleaned.size != list.size) {
+            Diag.log("rotate", "写入时过滤掉 " + (list.size - cleaned.size) + " 个占位条目")
+        }
         p(ctx).edit()
-            .putString("rotate_readers", list.joinToString("\n"))
+            .putString("rotate_readers", cleaned.joinToString("\n"))
             .apply()
-        Diag.log("rotate", "list=${list.size} 个：${list.joinToString(",")}")
+        Diag.log("rotate", "list=" + cleaned.size + " 个：" + cleaned.joinToString(","))
     }
 
     /** 轮询上次停在哪（用于算出「下一个」）。 */

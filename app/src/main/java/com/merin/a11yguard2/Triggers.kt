@@ -278,9 +278,25 @@ object Triggers {
      * 如果一个都没开，就开列表第一个。
      */
     fun rotateReader(ctx: Context, source: String) {
-        val list = AppSettings.rotateList(ctx).map { SvcRepo.normalize(it) }
+        // ══ 轮询时排除占位空壳（2026-12-09）══
+        //
+        // 用户要求：「占位本身是空的，不可能加入轮询机制，
+        //            让它脱离轮询，但不能把真 TalkBack 脱离」
+        //
+        // AppSettings.rotateList 读取时已经过滤，这里**再过滤一次**：
+        //   · 防御性：万一有其他调用方传入了未过滤的列表
+        //   · 轮询是用户高频操作，出错的代价比多一次 filter 高得多
+        //
+        // 真 TalkBack（com.google.android.marvin.talkback/...）不受影响：
+        // 它的包名不是我们的，isPlaceholderComp 返回 false。
+        val list = AppSettings.rotateList(ctx)
+            .map { SvcRepo.normalize(it) }
+            .filter { !AppSettings.isPlaceholderComp(ctx, it) }
+
         if (list.isEmpty()) {
-            Diag.log(source, "rotate skip：轮询列表为空")
+            Diag.log(source, "rotate skip：轮询列表为空（或只剩占位）")
+            // 用户按了手势却什么都没发生，必须告知
+            ReaderSwitchGuard.announce(ctx, "轮询列表为空，请先在设置里勾选读屏")
             return
         }
         Thread {
@@ -296,26 +312,80 @@ object Triggers {
             val current = list.firstOrNull { it in enabledSet }
                 ?: AppSettings.rotateLast(ctx).takeIf { it.isNotEmpty() }?.let { SvcRepo.normalize(it) }
 
-            val nextIdx = when {
-                current == null -> 0
-                else -> {
-                    val i = list.indexOf(current)
-                    if (i < 0) 0 else (i + 1) % list.size
+            // ══ 健康预检（2026-12-09 新增）══
+            //
+            // 轮询到「已启用但未绑定」的读屏时，切过去会没声音，
+            // 用户会以为手机坏了。所以先检查，跳过坏的并播报原因。
+            val (healthy, skipped) = ReaderHealth.nextHealthy(ctx, list, current)
+            val next = healthy ?: list[0]
+            val nextLabel = runCatching { SvcRepo.labelOf(ctx, next) }.getOrDefault(next)
+
+            Diag.log(
+                source,
+                "rotate current=" + current + " next=" + next + " (" + nextLabel + ") 跳过" +
+                    skipped.size + "个"
+            )
+
+            // 被跳过的读屏要告诉用户，否则用户会疑惑为什么跳过了某个
+            if (skipped.isNotEmpty()) {
+                val names = skipped.joinToString("、") { pair ->
+                    val l = runCatching { SvcRepo.labelOf(ctx, pair.first) }
+                        .getOrDefault(pair.first)
+                    l + "（" + pair.second.label + "）"
+                }
+                Diag.log(source, "跳过：" + names)
+                ReaderSwitchGuard.announce(ctx, "跳过 " + names)
+            }
+
+            // ══ 开启目标读屏（带重试）══
+            //
+            // 用户反馈：「所有读屏都关着时点轮询没反应」
+            //
+            // 原因：ToggleRouter 的 ok 依赖写入后立即验证绑定，
+            // 而冷启动读屏进程要 1-2 秒，验证容易失败 → 静默 return。
+            //
+            // 现在：失败后等 2 秒重试一次。冷启动场景重试通常就成功了。
+            var openRes = ToggleRouter.toggle(ctx, next, true)
+            AppSettings.bumpToggleStat(ctx, openRes)
+
+            if (!openRes.ok) {
+                Diag.log(
+                    source,
+                    "rotate 第 1 次开启失败（" + openRes.logLine() + "），2 秒后重试"
+                )
+                runCatching { Thread.sleep(2_000L) }
+                SvcRepo.invalidateAll()
+
+                // 重试前先确认：是不是其实已经开了？
+                // （ToggleRouter 返回 false 但实际写入成功了，这种假失败很常见）
+                val alreadyOn = runCatching {
+                    SvcRepo.isEnabled(ctx, next)
+                }.getOrDefault(false)
+
+                if (alreadyOn) {
+                    Diag.log(source, "rotate 复查发现其实已开启，继续")
+                    openRes = openRes.copy(verify = true)
+                } else {
+                    openRes = ToggleRouter.toggle(ctx, next, true)
+                    AppSettings.bumpToggleStat(ctx, openRes)
+                    Diag.log(source, "rotate 第 2 次开启：" + openRes.logLine())
                 }
             }
-            val next = list[nextIdx]
-            val nextLabel = SvcRepo.labelOf(ctx, next)
 
-            Diag.log(source, "rotate current=$current next=$next ($nextLabel) idx=$nextIdx/${list.size}")
-
-            // 开下一个
-            val openRes = ToggleRouter.toggle(ctx, next, true)
-            AppSettings.bumpToggleStat(ctx, openRes)
             if (!openRes.ok) {
-                // 开不起来就保留现状，别把用户唯一的读屏关了
-                Diag.log(source, "rotate abort：$next 开启失败，保留现状")
+                // 真开不起来：明确告知用户，不能静默
+                Diag.log(source, "rotate abort：$next 两次开启失败，保留现状")
+                ReaderSwitchGuard.announce(
+                    ctx, nextLabel + " 开启失败，请检查无障碍设置"
+                )
                 return@Thread
             }
+
+            // 开启成功后，给系统一点时间真正绑定，再往下走
+            //
+            // 为什么需要：紧接着要「关其他读屏」，如果目标还没绑上就关别的，
+            // 中间会有短暂的空窗（所有读屏都关着），用户完全失声。
+            runCatching { ReaderSwitchGuard.waitBound(ctx, next, 2_500L) }
 
             // 关列表里其他开着的
             for (other in list) {
@@ -340,7 +410,39 @@ object Triggers {
             }
 
             AppSettings.setRotateLast(ctx, next)
-            Diag.log(source, "rotate done -> $nextLabel")
+
+            // ══ 切换后确认 + 语音播报（2026-12-09 新增）══
+            //
+            // 盲人按了手势，必须知道「切到了哪个、成功没有」。
+            // 新读屏起来要 1-3 秒，这期间没有任何声音，
+            // 用户容易重复按 → 又切回去了。
+            //
+            // 用独立 TTS 播报：切换过程中读屏是断的，
+            // 只有系统 TTS 引擎能保证用户听到。
+            val bound = ReaderSwitchGuard.waitBound(ctx, next, 3000L)
+            if (bound) {
+                Diag.log(source, "rotate done -> " + nextLabel + " 已绑定")
+                ReaderSwitchGuard.announce(ctx, "已切到 " + nextLabel)
+            } else {
+                // 目标没绑上：最危险情况，用户会完全失声
+                Diag.log(source, "rotate 警告：" + next + " 未绑定")
+                if (current != null && current != next) {
+                    val rb = ToggleRouter.toggle(ctx, current, true)
+                    Diag.log(source, "rotate 回滚 " + current + " ok=" + rb.ok)
+                    if (rb.ok) {
+                        ReaderSwitchGuard.waitBound(ctx, current, 2000L)
+                        val curLabel = runCatching { SvcRepo.labelOf(ctx, current) }
+                            .getOrDefault(current)
+                        ReaderSwitchGuard.announce(
+                            ctx, nextLabel + " 启动失败，已回到 " + curLabel
+                        )
+                        return@Thread
+                    }
+                }
+                ReaderSwitchGuard.announce(
+                    ctx, nextLabel + " 启动失败，请检查无障碍设置"
+                )
+            }
         }.start()
     }
 

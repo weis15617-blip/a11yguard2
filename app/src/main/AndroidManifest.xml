@@ -27,6 +27,19 @@
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!--
+        Shizuku 授权权限（2026-12-07 补）
+
+        缺失时 Shizuku.isPreV11() 会返回 true，导致整个 Shizuku 通道
+        被判定为「无权限」，用户明明授权了也用不上。
+
+        Shizuku 的授权模型：
+          · 这个 uses-permission 是「申请资格」
+          · 用户在 Shizuku 应用里点「允许」是「实际授权」
+          两者缺一不可。
+    -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -122,12 +135,27 @@
 
         <!-- Shizuku 必需：服务端通过该 provider 把 binder 递交给本应用；
              缺了它 Shizuku.pingBinder() 永远为 false，界面会误报“Shizuku 未运行”。 -->
+        <!--
+            Shizuku Provider（2026-12-07 修正：补 android:permission）
+
+            这个 Provider 的作用是让 shizuku_server 把 Binder 递交给本应用。
+
+            原来的声明缺了 android:permission，导致：
+              · Provider 虽然注册成功（dumpsys 能看到）
+              · 但 Shizuku 服务端无法通过它递交 Binder
+              · 结果 Shizuku.pingBinder() 恒为 false
+              · 表现为「明明授权了，代码却报未运行」
+
+            官方要求的 6 个属性缺一不可：
+              name / authorities / multiprocess / enabled / exported / permission
+        -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
             android:enabled="true"
             android:exported="true"
-            android:multiprocess="false" />
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <!-- 内置更新：把下载好的 APK 以 content:// 形式交给系统安装器读取。
              自研实现（只暴露 .apk、只读、只在一个目录内），不引 androidx.core。 -->
@@ -184,6 +212,25 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="accessibility_guard_keepalive" />
         </service>
+        <!--
+            独立守护进程（2026-12-07 架构重构）
+
+            对标系统 mms_service：
+              com.android.mms:mms_service  oom_adj 100（独立守护，几乎不死）
+              com.android.mms 主进程        oom_adj 925（随时可杀）
+
+            本服务跑在独立进程 :daemon 里，主进程被 o-kill 后它仍存活，
+            会检测并拉起主进程、补回无障碍服务设置。
+        -->
+        <service
+            android:name=".DaemonService"
+            android:process=":daemon"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="accessibility_guard_keepalive" />
+        </service>
         <!-- 通知栏磁贴：静默切换读屏，零窗口零闪烁 -->
         <service
             android:name=".ReaderTileService"
@@ -208,6 +255,24 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+            <!--
+                自检闹钟的兜底接收器（2026-12-07 架构修复）
+
+                原来的闹钟只走 getForegroundService → GuardService，
+                这条链路在 Android 12+ FGS 限制和 ColorOS o-kill 下
+                都可能断掉，一旦断掉就是永久自锁死（实测 4.5 小时无恢复）。
+
+                静态广播接收器比前台服务容易启动得多，
+                作为 second channel 收到闹钟后直接调 SelfHeal 写回设置。
+            -->
+        <receiver
+            android:name=".CheckReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.merin.a11yguard2.CHECK" />
             </intent-filter>
         </receiver>
 

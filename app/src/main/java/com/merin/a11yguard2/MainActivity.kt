@@ -881,6 +881,26 @@ class MainActivity : AppCompatActivity() {
         items.add(if (pinned) "取消置顶" else "置顶到最前")
         items.add("发送到桌面（点图标即切换）")
 
+        // ══ 绑定到应用（2026-12-09 新增）══
+        //
+        // 只对「读屏类」服务显示 —— 守护服务、点按代理这些不需要绑定应用。
+        //
+        // 判据复用 AssistantBridge.isScreenReaderComp，与轮询互斥用同一套
+        // 读屏识别逻辑，保证一致。
+        //
+        // 占位空壳不显示（它本来就被排除在整个读屏体系之外）。
+        val isReader = AssistantBridge.isScreenReaderComp(comp) &&
+            !AppSettings.isPlaceholderComp(this, comp)
+        if (isReader) {
+            val boundCount = AppReaderBinding.bindings(this).count {
+                SvcRepo.normalize(it.value) == SvcRepo.normalize(comp)
+            }
+            items.add(
+                if (boundCount > 0) "绑定到应用（当前 $boundCount 个）"
+                else "绑定到应用（打开这些应用时自动切到本读屏）"
+            )
+        }
+
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle(label)
             .setItems(items.toTypedArray()) { _, which ->
@@ -908,6 +928,18 @@ class MainActivity : AppCompatActivity() {
                         fillServices()
                     }
                     3 -> requestPinShortcut(comp, label)
+                    4 -> {
+                        // 绑定到应用：只对读屏显示，索引 4 一定存在
+                        if (isReader) {
+                            Thread {
+                                val apps = runCatching { AppScanner.scan(this) }
+                                    .getOrElse { emptyList() }
+                                runOnUiThread {
+                                    showReaderAppBindDialog(comp, label, apps)
+                                }
+                            }.start()
+                        }
+                    }
                 }
             }
             .setNegativeButton("取消", null)
@@ -1239,6 +1271,123 @@ class MainActivity : AppCompatActivity() {
         }
         rotateRow.contentDescription = "轮询服务，${rotateSummary()}。点击选择读屏，长按绑定手势"
         ll.addView(cardWrap(rotateRow))
+
+        // ══ 按应用自动切换读屏（2026-12-09 新增）══
+        //
+        // 用户原话：
+        //   「扫描手机上的应用，右侧有一个绑定读屏软件。比如说打开微信，
+        //     自动就切换到哪一个读屏软件，打开到读书，就自动切换」
+        //
+        // 这是盲人真实工作流：微信看消息用列表导航强的读屏，
+        // 读书用长文朗读好的读屏，浏览器用 OCR 强的读屏。
+        // 以前只能手动切，切完再打开 App。
+        ll.addView(sectionTitle("按应用切换读屏"))
+        var abBusy = false
+        val abSw = MaterialSwitch(this).apply {
+            text = "打开应用时自动切换读屏"
+            textSize = 14f
+            setTextColor(Color.parseColor(TEXT))
+            isChecked = AppReaderBinding.enabled(this@MainActivity)
+            isFocusable = true
+            setOnCheckedChangeListener { _, v ->
+                if (abBusy) return@setOnCheckedChangeListener
+                AppReaderBinding.setEnabled(this@MainActivity, v)
+                toast(if (v) "已开启，请绑定应用" else "已关闭")
+                fillServices()
+            }
+        }
+        ll.addView(cardWrap(abSw))
+
+        if (AppReaderBinding.enabled(this)) {
+            // ══ 绑定入口不在这里（2026-12-09 调整）══
+            //
+            // 用户原话：「每个读屏绑定的肯定不一样，在那里选择太麻烦，
+            //            就按照弹窗绑定比较合理」
+            //
+            // 正确路径：服务页 → 长按某个读屏卡片 → 「绑定到应用」
+            // 这样一次操作能绑一批应用，而且是「从这个读屏出发」思考，
+            // 符合使用者心智。
+            //
+            // 这里只显示当前绑定概况 + 操作指引。
+            val boundMap = AppReaderBinding.bindings(this)
+            if (boundMap.isEmpty()) {
+                ll.addView(hint(
+                    "还没有绑定任何应用。\n\n" +
+                        "用法：在下面的服务列表里长按一个读屏 → 点「绑定到应用」→ " +
+                        "勾选它负责的应用。\n\n" +
+                        "之后打开那些应用时会自动切到该读屏（互斥，会关掉其他读屏）。"
+                ))
+            } else {
+                // 按读屏分组显示，让用户一眼看清「谁负责哪些应用」
+                val byReader = boundMap.entries.groupBy { it.value }
+                val summary = buildString {
+                    append("当前绑定 ").append(boundMap.size).append(" 个应用：\n")
+                    byReader.forEach { (comp, list) ->
+                        val readerLabel = runCatching { SvcRepo.labelOf(this@MainActivity, comp) }
+                            .getOrDefault(comp)
+                        val names = list.take(3).joinToString("、") { e ->
+                            runCatching { AppScanner.labelOf(this@MainActivity, e.key) }
+                                .getOrDefault(e.key)
+                        }
+                        append("· ").append(readerLabel).append("：").append(names)
+                        if (list.size > 3) append(" 等 ").append(list.size).append(" 个")
+                        append("\n")
+                    }
+                    append("\n要修改：长按下面列表里的读屏 → 「绑定到应用」")
+                }
+                ll.addView(hint(summary))
+            }
+        }
+
+        // ══ 读屏健康看板（2026-12-09 新增）══
+        //
+        // 盲人通常配 3-5 个读屏，但某个读屏可能「已启用却已损坏」：
+        // 被系统标记 Crashed、被 o-kill 杀了、或 APK 升级后组件名变了。
+        // 轮询到这种读屏，切过去会没声音，用户以为手机坏了。
+        //
+        // 这一栏让用户在切换之前就看到哪个能用、哪个坏了，
+        // 并且可以一键修复。
+        ll.addView(clickRow("读屏健康检查") {
+            Thread {
+                val report = runCatching { ReaderHealth.report(this@MainActivity) }
+                    .getOrElse { "读取失败：" + it.javaClass.simpleName }
+                runOnUiThread {
+                    androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
+                        .setTitle("读屏健康检查")
+                        .setMessage(report)
+                        .setPositiveButton("修复不健康的") { _, _ ->
+                            Thread {
+                                val list = AppSettings.rotateList(this@MainActivity)
+                                var fixed = 0
+                                list.forEach { comp ->
+                                    val st = runCatching {
+                                        ReaderHealth.check(this@MainActivity, comp)
+                                    }.getOrNull()
+                                    if (st == ReaderHealth.State.STALE || st == ReaderHealth.State.DAMAGED) {
+                                        if (ReaderHealth.repair(this@MainActivity, comp)) fixed++
+                                    }
+                                }
+                                runOnUiThread {
+                                    toast(
+                                        if (fixed > 0) "已修复 " + fixed + " 个"
+                                        else "没有可自动修复的（组件失效需重装该读屏）"
+                                    )
+                                }
+                            }.start()
+                        }
+                        .setNeutralButton("重新检查") { _, _ ->
+                            fillServices()
+                        }
+                        .setNegativeButton("关闭", null)
+                        .show()
+                }
+            }.start()
+        })
+        ll.addView(hint(
+            "在轮询前检查每个读屏是否真的可用。" +
+                "\n\n「已启用但未绑定」表示系统标记了它崩溃过，切过去会没声音 —— " +
+                "轮询时会自动跳过并播报原因。"
+        ))
 
         // ── 附加服务 ──
         // 用户原话：「有很多的读屏软件呢，它是要开启附加服务才能朗读更多的功能。
@@ -1604,7 +1753,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildRotateDialog(readers: List<SvcRow>) {
-        if (readers.isEmpty()) {
+        // ══ 排除占位空壳（2026-12-09）══
+        //
+        // 用户要求：「占位本身是空的，不可能加入轮询机制」
+        //
+        // 这是第四层防护（前三层在 AppSettings.rotateList / setRotateList
+        // 和 Triggers.rotateReader）。在这里也过滤，是为了让**用户根本看不到**
+        // 这个选项 —— 看不到就不会误勾。
+        //
+        // 真 TalkBack 不受影响：它的包名不是我们的，isPlaceholderComp 返回 false，
+        // 所以正常显示、可以加入轮询。
+        val visible = readers.filter { !AppSettings.isPlaceholderComp(this, it.comp) }
+        if (visible.isEmpty()) {
             toast("没有找到读屏软件")
             return
         }
@@ -1622,7 +1782,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         val checks = LinkedHashMap<String, androidx.appcompat.widget.AppCompatCheckBox>()
-        for (r in readers) {
+        for (r in visible) {
             val norm = SvcRepo.normalize(r.comp)
             val cb = androidx.appcompat.widget.AppCompatCheckBox(this).apply {
                 text = r.label + if (r.enabled) "（当前已开）" else ""
@@ -1641,7 +1801,7 @@ class MainActivity : AppCompatActivity() {
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("保存") { _, _ ->
                 // 保持 readers 的展示顺序，筛出勾选的
-                val picked = readers
+                val picked = visible
                     .map { SvcRepo.normalize(it.comp) }
                     .filter { checks[it]?.isChecked == true }
                 AppSettings.setRotateList(this, picked)
@@ -2606,6 +2766,13 @@ class MainActivity : AppCompatActivity() {
         ll.addView(cardWrap(clickRow("最近一次自愈：" + AppSettings.lastHealText(this)) { show(4) }))
         ll.addView(cardWrap(clickRow("紧急恢复：关闭守护服务并解除全部加锁") { emergency() }))
 
+        // ══ TalkBack 占位 ══
+        //
+        // 这个开关的作用：往系统无障碍列表写一条假的 TalkBack 条目，
+        // 骗过那些「只检查 TalkBack 是否开启」的第三方应用。
+        //
+        // 它和真实读屏走同一套互斥：开启占位会自动关掉其他读屏，
+        // 保证列表里只有一个读屏类条目在开。
         ll.addView(sectionTitle("TalkBack 占位（实验）"))
         var tbBusy = false
         val tbSw = MaterialSwitch(this).apply {
@@ -2624,6 +2791,16 @@ class MainActivity : AppCompatActivity() {
                     toast("需先完成「直写授权」或连接 Shizuku，才能写入系统设置")
                     return@setOnCheckedChangeListener
                 }
+                // 开启前先提示会影响其他读屏
+                if (v && TalkBackPlace.isOn(this@MainActivity).not()) {
+                    val others = runCatching {
+                        SvcRepo.all(this@MainActivity)
+                            .filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }
+                    }.getOrElse { emptyList() }
+                    if (others.isNotEmpty()) {
+                        toast("开启占位会关闭当前读屏（读屏互斥）")
+                    }
+                }
                 Thread {
                     val ok = TalkBackPlace.setEnabled(this@MainActivity, v, "ui")
                     runOnUiThread {
@@ -2633,14 +2810,18 @@ class MainActivity : AppCompatActivity() {
                             tbBusy = false
                             toast(if (v) "开启失败：见诊断页 [tbplace]" else "撤销未完成：见诊断页 [tbplace]")
                         } else {
-                            toast(if (v) "占位已开启（只影响检测，不朗读）" else "占位已关闭，痕迹已清理")
+                            toast(if (v) "占位已开启（只影响检测，不朗读；已关闭其他读屏）" else "占位已关闭，痕迹已清理")
                         }
                     }
                 }.start()
             }
         }
         ll.addView(cardWrap(tbSw))
-        ll.addView(hint("只影响“看起来是否开启”：不朗读、不接管触摸、不消费按键；关闭开关会撤销全部写入。"))
+        ll.addView(hint(
+            "只影响「看起来是否开启」：不朗读、不接管触摸、不消费按键；关闭开关会撤销全部写入。" +
+                "\n\n读屏互斥：开启占位会自动关闭其他读屏（附加服务不受影响），" +
+                "和本应用里切换读屏的规则一致。"
+        ))
 
         ll.addView(sectionTitle("防误触"))
         val sw = MaterialSwitch(this).apply {
@@ -3163,6 +3344,52 @@ class MainActivity : AppCompatActivity() {
 
     private fun pageDiag(): View {
         val ll = column()
+        // ══════════ 服务卡死检测 ══════════
+        //
+        // 背景：ColorOS 反复 o-kill 进程后，无障碍服务会被系统标记为
+        // Crashed 并拒绝重新绑定。此时 SelfHeal 看到 settings 里还有
+        // 这个组件，就判定「无需补回」，永久卡死。
+        // 表现为：功能全废，必须手动点图标。
+        //
+        // 这里给用户一个可见的状态 + 一键强制重绑。
+        ll.addView(sectionTitle("服务状态"))
+        val stuckDesc = TextView(this).apply {
+            text = StuckServiceRepair.describe(this@MainActivity)
+            textSize = 14f
+            setTextColor(Color.parseColor(TEXT))
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        ll.addView(stuckDesc)
+        val stuckBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        stuckBar.addView(pill("刷新状态") {
+            stuckDesc.text = StuckServiceRepair.describe(this@MainActivity)
+            toast("已刷新")
+        })
+        stuckBar.addView(pill("⚡ 立即修复") {
+            val d = StuckServiceRepair.diagnose(this@MainActivity)
+            if (d.stuckComps.isEmpty()) {
+                toast("服务都在正常绑定，无需修复")
+                return@pill
+            }
+            // 用户手动点 = 明确意图，跳过配额与冷却
+            StuckServiceRepair.resetLimits(this@MainActivity)
+            val ok = StuckServiceRepair.forceRebind(
+                this@MainActivity, "manual", force = true
+            )
+            toast(if (ok) "已强制重绑，点刷新看结果" else "重绑失败，请检查 WRITE_SECURE_SETTINGS 权限")
+            stuckDesc.text = StuckServiceRepair.describe(this@MainActivity)
+        })
+        ll.addView(stuckBar)
+        ll.addView(
+            hint(
+                "「在设置里但未绑定」= 系统把它标记为崩溃并拒绝重绑。" +
+                    "自动修复每天 1 次（ColorOS 每次写都会弹窗），手动点不受限制。"
+            )
+        )
+
 
         // ---- 传感器数据记录（用于把「甩动」和「拿起放下」的真实波形录下来）----
         ll.addView(sectionTitle("诊断日志"))
@@ -4266,6 +4493,351 @@ private fun openBatteryOptimization() {
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
+
+    /**
+     * 应用绑定对话框：应用列表 + 每个应用当前绑定的读屏，点一下换。
+     *
+     * 用户原话：「扫描手机上的应用，右侧有一个绑定读屏软件」
+     *
+     * 交互设计（针对读屏用户）：
+     *   · 每行一个应用，contentDescription 说清「应用名、当前绑定什么、双击做什么」
+     *   · 点行 → 弹读屏列表 → 选一个 → 立即保存并刷新本行
+     *   · 已绑定的排在前面并带 ✓ 标记
+     *   · 顶部可切换「只看已绑定」，避免几百个应用逐个听
+     */
+    private fun showAppBindingDialog(
+        apps: List<AppScanner.AppRow>,
+        readers: List<SvcRow>,
+    ) {
+        if (apps.isEmpty()) {
+            toast("没有扫描到可绑定的应用")
+            return
+        }
+        if (readers.isEmpty()) {
+            toast("没有找到读屏软件")
+            return
+        }
+
+        var onlyBound = false
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(6))
+        }
+
+        val filter = androidx.appcompat.widget.AppCompatCheckBox(this).apply {
+            textSize = 14f
+            setTextColor(Color.parseColor(SUB))
+            isFocusable = true
+        }
+        box.addView(filter)
+
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        box.addView(listBox)
+
+        // 用可变持有者实现递归闭包（Kotlin 不允许 val 自引用）
+        var renderHolder: (() -> Unit)? = null
+        val render: () -> Unit = {
+            renderHolder?.invoke()
+        }
+        renderHolder = {
+                listBox.removeAllViews()
+                val bindings = AppReaderBinding.bindings(this@MainActivity)
+                filter.text = if (onlyBound)
+                    "只看已绑定（共 " + bindings.size + " 个）"
+                else
+                    "显示全部（共 " + apps.size + " 个）"
+                filter.isChecked = onlyBound
+
+                val shown = apps
+                    .map { it.copy(boundComp = bindings[it.pkg]) }
+                    .filter { !onlyBound || it.boundComp != null }
+                    .sortedWith(
+                        compareByDescending<AppScanner.AppRow> { it.boundComp != null }
+                            .thenBy { it.label }
+                    )
+
+                if (shown.isEmpty()) {
+                    listBox.addView(TextView(this@MainActivity).apply {
+                        text = "还没有绑定任何应用"
+                        textSize = 14f
+                        setTextColor(Color.parseColor(SUB))
+                        setPadding(dp(4), dp(16), dp(4), dp(16))
+                    })
+                } else shown.forEach { row ->
+                    val readerLabel = row.boundComp?.let {
+                        runCatching { SvcRepo.labelOf(this@MainActivity, it) }
+                            .getOrDefault(it)
+                    }
+                    val tv = TextView(this@MainActivity).apply {
+                        text = (if (row.boundComp != null) "✓ " else "　") + row.label +
+                            if (row.boundComp != null) "  →  $readerLabel" else "  （未绑定）"
+                        textSize = 15f
+                        setTextColor(Color.parseColor(TEXT))
+                        setPadding(dp(6), dp(12), dp(6), dp(12))
+                        isFocusable = true
+                        isClickable = true
+                        contentDescription =
+                            row.label + if (row.boundComp != null)
+                                "，已绑定 $readerLabel，双击更改"
+                            else "，未绑定，双击选择读屏"
+                        setOnClickListener {
+                            pickReaderFor(row, readers, bindings) { render() }
+                        }
+                    }
+                    listBox.addView(tv)
+                }
+        }
+
+        filter.setOnCheckedChangeListener { _, v ->
+            onlyBound = v
+            render()
+        }
+
+        render()
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("按应用绑定读屏")
+            .setView(androidx.core.widget.NestedScrollView(this).apply { addView(box) })
+            .setNegativeButton("关闭") { _, _ -> fillServices() }
+            .show()
+
+        Diag.log(
+            "appbind",
+            "打开绑定对话框：应用 " + apps.size + " 个，读屏 " + readers.size + " 个"
+        )
+    }
+
+    /**
+     * 为某个应用选读屏。
+     */
+    private fun pickReaderFor(
+        row: AppScanner.AppRow,
+        readers: List<SvcRow>,
+        bindings: Map<String, String>,
+        onDone: () -> Unit,
+    ) {
+        val names = ArrayList<String>()
+        val comps = ArrayList<String?>()
+        names.add("不绑定（清除）")
+        comps.add(null)
+        readers.forEach { r ->
+            names.add(r.label + if (r.enabled) "（当前已开）" else "")
+            comps.add(SvcRepo.normalize(r.comp))
+        }
+
+        val cur = bindings[row.pkg]
+        val curLabel = cur?.let {
+            runCatching { SvcRepo.labelOf(this, it) }.getOrDefault(it)
+        }
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(row.label + if (curLabel != null) "（当前：$curLabel）" else "")
+            .setItems(names.toTypedArray()) { _, which ->
+                AppReaderBinding.setBinding(this, row.pkg, comps[which])
+                val chosen = comps[which]
+                if (chosen == null) {
+                    toast("已清除 " + row.label + " 的绑定")
+                } else {
+                    val l = runCatching { SvcRepo.labelOf(this, chosen) }
+                        .getOrDefault(chosen)
+                    toast(row.label + " → " + l)
+                }
+                onDone()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+
+    /**
+     * 从「读屏」出发绑定应用：勾选这个读屏负责哪些应用。
+     *
+     * 用户原话：
+     *   「这个读屏软件绑定到第三方应用，应该直接长按读屏，然后点击绑定应用，
+     *     然后弹出来这个应用列表，但一定要加搜索框，要不然太多了没法瞬间找到」
+     *
+     * 为什么这个方向对：
+     *   · 使用者的心智是「我这个读屏负责哪些 App」，不是「我这个 App 用哪个读屏」
+     *   · 一次操作能绑一批，不用逐个应用去选
+     *   · 搜索框能瞬间定位（60-90 个应用逐个听太慢）
+     *
+     * 交互（针对读屏用户）：
+     *   · 顶部搜索框：输入即过滤，contentDescription 说明「输入应用名过滤」
+     *   · 每行一个应用，已绑到「本读屏」的打勾
+     *   · 已绑到「其他读屏」的显示提示文字，勾选会覆盖
+     *   · 底部三个按钮：保存 / 全不选 / 取消
+     */
+    private fun showReaderAppBindDialog(
+        readerComp: String,
+        readerLabel: String,
+        apps: List<AppScanner.AppRow>,
+    ) {
+        if (apps.isEmpty()) {
+            toast("没有扫描到可绑定的应用")
+            return
+        }
+
+        val normReader = SvcRepo.normalize(readerComp)
+        // 当前绑定表：包名 → 读屏组件
+        val bindings = HashMap<String, String>(AppReaderBinding.bindings(this))
+        // 勾选状态（初始 = 当前绑到这个读屏的）
+        val checked = HashSet<String>()
+        bindings.forEach { (pkg, comp) ->
+            if (SvcRepo.normalize(comp) == normReader) checked.add(pkg)
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(6))
+        }
+
+        // ── 搜索框 ──
+        val search = android.widget.EditText(this).apply {
+            hint = "搜索应用名"
+            textSize = 15f
+            setSingleLine(true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            contentDescription = "搜索应用，输入应用名可过滤列表"
+        }
+        box.addView(search)
+
+        // ── 已选计数 ──
+        val counter = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor(SUB))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+        }
+        box.addView(counter)
+
+        // ── 列表 ──
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        box.addView(listBox)
+
+        lateinit var render: () -> Unit
+
+        fun countText(): String {
+            return "已选 " + checked.size + " 个应用（本读屏：" + readerLabel + "）"
+        }
+
+        render = {
+            val q = search.text?.toString()?.trim().orEmpty()
+            listBox.removeAllViews()
+            counter.text = countText()
+
+            val shown = apps
+                .filter { q.isEmpty() || it.label.contains(q, ignoreCase = true) ||
+                    it.pkg.contains(q, ignoreCase = true) }
+                .sortedWith(
+                    compareByDescending<AppScanner.AppRow> { it.pkg in checked }
+                        .thenBy { it.label }
+                )
+
+            if (shown.isEmpty()) {
+                listBox.addView(TextView(this@MainActivity).apply {
+                    text = if (q.isEmpty()) "没有可绑定的应用" else "没有匹配「" + q + "」的应用"
+                    textSize = 14f
+                    setTextColor(Color.parseColor(SUB))
+                    setPadding(dp(4), dp(16), dp(4), dp(16))
+                })
+            } else {
+                shown.forEach { row ->
+                    val otherOwner = bindings[row.pkg]
+                        ?.takeIf { SvcRepo.normalize(it) != normReader }
+                        ?.let { runCatching { SvcRepo.labelOf(this@MainActivity, it) }
+                            .getOrDefault(it) }
+
+                    val cb = androidx.appcompat.widget.AppCompatCheckBox(this@MainActivity).apply {
+                        text = if (otherOwner != null)
+                            row.label + "（现在用 " + otherOwner + "）"
+                        else row.label
+                        textSize = 15f
+                        setTextColor(Color.parseColor(TEXT))
+                        isChecked = row.pkg in checked
+                        isFocusable = true
+                        setPadding(dp(4), dp(10), dp(4), dp(10))
+                        contentDescription =
+                            row.label +
+                                if (otherOwner != null)
+                                    "，当前绑定到 $otherOwner，勾选会改为 $readerLabel"
+                                else if (row.pkg in checked) "，已绑定本读屏"
+                                else "，未绑定"
+                        setOnCheckedChangeListener { _, v ->
+                            if (v) checked.add(row.pkg) else checked.remove(row.pkg)
+                            counter.text = countText()
+                        }
+                    }
+                    listBox.addView(cb)
+                }
+            }
+        }
+
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                render()
+            }
+        })
+
+        render()
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("「" + readerLabel + "」负责哪些应用")
+            .setView(androidx.core.widget.NestedScrollView(this).apply {
+                addView(box)
+            })
+            .setPositiveButton("保存") { _, _ ->
+                // 保存：本读屏勾选的写入，未勾选且原本属于本读屏的清除
+                var added = 0
+                var removed = 0
+                val nowBindings = HashMap<String, String>(AppReaderBinding.bindings(this))
+
+                checked.forEach { pkg ->
+                    val cur = nowBindings[pkg]
+                    if (cur == null || SvcRepo.normalize(cur) != normReader) {
+                        AppReaderBinding.setBinding(this, pkg, readerComp)
+                        added++
+                    }
+                }
+                // 原本绑到本读屏但这次取消勾选的
+                nowBindings.forEach { (pkg, comp) ->
+                    if (SvcRepo.normalize(comp) == normReader && pkg !in checked) {
+                        AppReaderBinding.setBinding(this, pkg, null)
+                        removed++
+                    }
+                }
+
+                // 有绑定却总开关没开 → 自动打开，否则用户以为没生效
+                if ((added > 0 || checked.isNotEmpty()) && !AppReaderBinding.enabled(this)) {
+                    AppReaderBinding.setEnabled(this, true)
+                    toast("已开启「按应用切换读屏」")
+                }
+
+                toast(
+                    "已保存：新增 " + added + " 个" +
+                        if (removed > 0) "，移除 " + removed + " 个" else ""
+                )
+                fillServices()
+            }
+            .setNeutralButton("全不选") { _, _ ->
+                checked.clear()
+                render()
+                toast("已清空勾选，记得点保存")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+
+        Diag.log(
+            "appbind",
+            "打开绑定弹窗 reader=" + readerComp + " 应用=" + apps.size + " 个"
+        )
+    }
+
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 

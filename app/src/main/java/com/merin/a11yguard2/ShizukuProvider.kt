@@ -12,6 +12,32 @@ import rikka.shizuku.Shizuku
 class ShizukuProvider : ToggleProvider {
     override val route: String = RouteLogic.ROUTE_SHIZUKU
 
+    /**
+     * 执行层状态。
+     *
+     * ══════════════════════════════════════════════════════════════
+     * 2026-12-07 修正：同时支持两套 Shizuku API
+     * ══════════════════════════════════════════════════════════════
+     *
+     * Shizuku 有两套授权机制，必须都支持：
+     *
+     *   ① pre-v11（Legacy）
+     *      用普通 Android 权限 moe.shizuku.manager.permission.API_V23，
+     *      通过 Context.checkSelfPermission 查。
+     *      Shizuku 界面上显示 "Legacy" 标记。
+     *
+     *   ② v11+
+     *      用 Binder 调用 Shizuku.checkSelfPermission()。
+     *
+     * 原代码是：
+     *     Shizuku.isPreV11() -> NO_PERMISSION      ← 只要是 Legacy 就判无权限
+     *     checkSelfPermission() != GRANTED -> ...
+     *
+     * 问题：isPreV11() 在**缺少 uses-permission 声明**时恒为 true，
+     * 于是用户明明在 Shizuku 里点了允许，我们却报「无权限」。
+     *
+     * 现在：按实际 API 版本分流检查，两条路都能通。
+     */
     override fun status(ctx: Context): String = try {
         when {
             // pingBinder 为 false 有两种完全不同的原因：服务端没起，或本机根本没装 Shizuku 管理端
@@ -20,13 +46,33 @@ class ShizukuProvider : ToggleProvider {
             } else {
                 RouteLogic.SHIZUKU_NOT_INSTALLED
             }
-            Shizuku.isPreV11() -> RouteLogic.SHIZUKU_NO_PERMISSION
-            Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> RouteLogic.SHIZUKU_NO_PERMISSION
+            // 双通道授权检查
+            !granted(ctx) -> RouteLogic.SHIZUKU_NO_PERMISSION
             else -> RouteLogic.SHIZUKU_AVAILABLE
         }
     } catch (t: Throwable) {
         RouteLogic.SHIZUKU_UNSUPPORTED
     }
+
+    /**
+     * 统一的授权检查（同时支持 pre-v11 与 v11+）。
+     *
+     * 两套 API 的差异：
+     *   · isPreV11() = true  → Shizuku 判定本应用用旧 API，
+     *                          权限是普通 Android 权限，用 Context 查
+     *   · isPreV11() = false → 新版，用 Binder 查
+     *
+     * 注意：`Shizuku.isPreV11()` 本身在**服务端未就绪**时也可能抛异常或返回
+     * true，所以外面套 runCatching，失败就当未授权。
+     */
+    fun granted(ctx: Context): Boolean = runCatching {
+        if (!Shizuku.pingBinder()) return@runCatching false
+        if (Shizuku.isPreV11()) {
+            isPreV11Granted(ctx)
+        } else {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }
+    }.getOrDefault(false)
 
     private fun installed(ctx: Context): Boolean = managerPackages(ctx).isNotEmpty()
 
@@ -37,6 +83,21 @@ class ShizukuProvider : ToggleProvider {
          *
          * Shizuku.newProcess 在 13.1.5 里不是 public API，用反射调用。
          */
+        /**
+         * pre-v11 API 的授权检查。
+         *
+         * Shizuku 有两套授权机制：
+         *   · pre-v11：一个普通 Android 权限 moe.shizuku.manager.permission.API_V23，
+         *              用 Context.checkSelfPermission 查
+         *   · v11+   ：Shizuku.checkSelfPermission()（Binder 调用）
+         *
+         * 本方法只做 pre-v11 的检查。没授权时静默返回 false。
+         */
+        fun isPreV11Granted(ctx: Context): Boolean = runCatching {
+            ctx.checkSelfPermission("moe.shizuku.manager.permission.API_V23") ==
+                PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+
         fun execShell(cmd: String): Int {
             val clazz = Shizuku::class.java
             val strArr = Array<String>::class.java
