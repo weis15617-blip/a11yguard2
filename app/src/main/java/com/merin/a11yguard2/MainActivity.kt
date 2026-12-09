@@ -1299,6 +1299,45 @@ class MainActivity : AppCompatActivity() {
         ll.addView(cardWrap(abSw))
 
         if (AppReaderBinding.enabled(this)) {
+            // ══ 退出恢复开关（2026-12-09）══
+            //
+            // 用户原话：「加一个开关，比如说单应用切换，是否退出，
+            //            恢复原有读屏的状态」
+            //
+            // 为什么需要这个开关：
+            //   不恢复的话，退出 QQ 后天坦还开着，用户再进别的应用又切一个，
+            //   两个读屏同时跑 —— 这是不允许的。
+            //   但有些用户就想「在哪儿都用同一个读屏」，那就关掉这个开关。
+            var reBusy = false
+            val restoreSw = MaterialSwitch(this).apply {
+                text = "退出应用时恢复原读屏"
+                textSize = 14f
+                setTextColor(Color.parseColor(TEXT))
+                isChecked = AppReaderBinding.restoreOnExit(this@MainActivity)
+                isFocusable = true
+                setOnCheckedChangeListener { _, v ->
+                    if (reBusy) return@setOnCheckedChangeListener
+                    AppReaderBinding.setRestoreOnExit(this@MainActivity, v)
+                    toast(
+                        if (v) "退出绑定应用时会切回进入前的读屏"
+                        else "退出后保持当前读屏，不再恢复"
+                    )
+                    fillServices()
+                }
+            }
+            ll.addView(cardWrap(restoreSw))
+            ll.addView(hint(
+                "开启：桌面(解说) → 进QQ(切天坦) → 退出QQ 自动切回解说。" +
+                    "\n\n关闭：退出后仍保持天坦，直到你进下一个绑定应用。" +
+                    "\n\n无论开关如何，恢复时都是「切回原读屏」而不是「关掉」——" +
+                    "绝不会出现退出后没有任何读屏的情况。"
+            ))
+
+            ll.addView(clickRow("清理退出恢复记录") {
+                AppReaderBinding.clearEnterStatePublic(this@MainActivity)
+                toast("已清理（下次进绑定应用会重新记录）")
+            })
+
             // ══ 绑定入口不在这里（2026-12-09 调整）══
             //
             // 用户原话：「每个读屏绑定的肯定不一样，在那里选择太麻烦，
