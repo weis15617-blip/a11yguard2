@@ -127,7 +127,10 @@ class GuardService : Service() {
         observe()
         // TalkBack 占位与守护/加锁无关：开关打开时只做一次对齐，关闭时由打开 App 的 reconcile 清理残留
         if (TalkBackPlace.isOn(this)) {
-            Thread { TalkBackPlace.reconcile(this, "fgs") }.start()
+            Thread {
+                runCatching { TalkBackPlace.reconcile(this, "fgs") }
+                    .onFailure { Diag.log("tbplace", "fgs reconcile 异常：" + it.javaClass.simpleName) }
+            }.start()
         }
         // 崩溃循环被拦截时，跳过所有自动修复（等用户手动打开）
         if (crashLoopBlocked) {
@@ -190,6 +193,9 @@ class GuardService : Service() {
     /** 15 分钟定时自检：flag / 两条核心服务 / 绑定状态，缺了就补；全部写 diag.log。 */
     private fun selfCheck() {
         Thread {
+            // 2026-12-09：自检线程自己兜异常。它要读系统设置、补缺失服务、查卡死，
+            // 任何一步抛异常都会让守护进程整个消失（守护是前台服务，死了就没人管读屏）。
+            try {
             val flag = secureEnabledFlag()
             val has = SvcRepo.enabledComps(this)
             val needTap = AppSettings.tapDesiredOn(this)
@@ -206,6 +212,9 @@ class GuardService : Service() {
             runCatching { StuckServiceRepair.healIfStuck(this) }
             AppSettings.markHeal(this, "selfcheck", if (ok) "成功" else "部分失败")
             Diag.log("selfcheck", "repair=$ok")
+            } catch (t: Throwable) {
+                Diag.log("selfcheck", "自检异常：" + t.javaClass.simpleName + " " + t.message)
+            }
         }.start()
     }
 
@@ -328,6 +337,9 @@ class GuardService : Service() {
     private fun startBootRepair() {
         if (!bootRepairRunning.compareAndSet(false, true)) return
         Thread {
+            // 2026-12-09：开机修复线程自己兜异常。它要 sleep 到 40 秒、
+            // 反复写系统设置，异常逃出去就是开机后没人修读屏。
+            try {
             val offsets = longArrayOf(0L, 5_000L, 15_000L, 40_000L)
             var elapsed = 0L
             for ((i, target) in offsets.withIndex()) {
@@ -358,6 +370,11 @@ class GuardService : Service() {
             }
             bootRepairRunning.set(false)
             Diag.log("bootrepair", "give up attempts=${offsets.size}")
+            } catch (t: Throwable) {
+                Diag.log("bootrepair", "异常：" + t.javaClass.simpleName + " " + t.message)
+            } finally {
+                bootRepairRunning.set(false)
+            }
         }.start()
     }
 
@@ -669,6 +686,16 @@ class GuardService : Service() {
         }
         if (todo.isEmpty()) return
         Thread {
+            // 2026-12-09：修复线程自己兜异常，并且 goForeground 必须在 finally 里跑。
+            // 原来 restoreOne 抛异常时，线程直接死，goForeground 不执行 →
+            // 通知栏计数永远停在旧值，用户看到「守护没反应」。
+            try {
+                todo.forEach { comp -> restoreOne(comp, locked = locked.contains(comp)) }
+            } catch (t: Throwable) {
+                Diag.log("assess", "修复线程异常：" + t.javaClass.simpleName + " " + t.message)
+            } finally {
+                handler.post { goForeground() }
+            }
             todo.forEach { comp -> restoreOne(comp, locked = locked.contains(comp)) }
             handler.post { goForeground() }
         }.start()

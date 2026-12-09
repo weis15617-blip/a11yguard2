@@ -135,11 +135,16 @@ object Triggers {
         }
         Diag.log(source, "ensure 需要拉起: $target")
         Thread {
-            val res = ToggleRouter.toggle(ctx, target, true)
-            AppSettings.bumpToggleStat(ctx, res)
-            Diag.log(source, "ensure ${res.logLine()}")
-            // 同上：ensure 是锁屏/解锁这类周期性动作，不该额外震。
-            // 用户正在听书时被震一下反而打断。
+            // 2026-12-09：裸线程必须自己兜异常，否则一次意外就让进程消失
+            try {
+                val res = ToggleRouter.toggle(ctx, target, true)
+                AppSettings.bumpToggleStat(ctx, res)
+                Diag.log(source, "ensure ${res.logLine()}")
+                // 同上：ensure 是锁屏/解锁这类周期性动作，不该额外震。
+                // 用户正在听书时被震一下反而打断。
+            } catch (t: Throwable) {
+                Diag.log(source, "ensure 异常：" + t.javaClass.simpleName + " " + t.message)
+            }
         }.start()
     }
 
@@ -164,9 +169,13 @@ object Triggers {
         }
         Diag.log(source, "off 需要关闭: $target")
         Thread {
-            val res = ToggleRouter.toggle(ctx, target, false)
-            AppSettings.bumpToggleStat(ctx, res)
-            Diag.log(source, "off ${res.logLine()}")
+            try {
+                val res = ToggleRouter.toggle(ctx, target, false)
+                AppSettings.bumpToggleStat(ctx, res)
+                Diag.log(source, "off ${res.logLine()}")
+            } catch (t: Throwable) {
+                Diag.log(source, "off 异常：" + t.javaClass.simpleName + " " + t.message)
+            }
         }.start()
     }
 
@@ -178,14 +187,18 @@ object Triggers {
         }
         val want = !SvcRepo.isEnabled(ctx, comp)
         Thread {
-            val res = ToggleRouter.toggle(ctx, comp, want)
-            AppSettings.bumpToggleStat(ctx, res)
-            Diag.log(source, "want=$want ${res.logLine()}")
-            // 注意：这里**不震**。
-            //
-            // 手势层（BackTapWatcher / ShakeWatcher）已经在触发的瞬间震过了，
-            // 这里再震一次会形成"咚咚"两声（间隔几十毫秒），听感晃晃悠悠。
-            // 震动统一由手势层负责，执行层静默。
+            try {
+                val res = ToggleRouter.toggle(ctx, comp, want)
+                AppSettings.bumpToggleStat(ctx, res)
+                Diag.log(source, "want=$want ${res.logLine()}")
+                // 注意：这里**不震**。
+                //
+                // 手势层（BackTapWatcher / ShakeWatcher）已经在触发的瞬间震过了，
+                // 这里再震一次会形成"咚咚"两声（间隔几十毫秒），听感晃晃悠悠。
+                // 震动统一由手势层负责，执行层静默。
+            } catch (t: Throwable) {
+                Diag.log(source, "toggle 异常：" + t.javaClass.simpleName + " " + t.message)
+            }
         }.start()
     }
 
@@ -320,6 +333,9 @@ object Triggers {
             return
         }
         Thread {
+            // 2026-12-09：裸线程自己兜异常。这个线程里要读系统设置、切读屏、
+            // 播报，任何一步抛异常都会让整个进程消失，用户只看到「按了没反应」。
+            try {
             // 强制读实时状态（缓存会导致轮询判定错乱）
             SvcRepo.invalidateAll()
 
@@ -452,6 +468,12 @@ object Triggers {
                 }
                 ReaderSwitchGuard.announce(
                     ctx, nextLabel + " 启动失败，请检查无障碍设置"
+                )
+            }
+            } catch (t: Throwable) {
+                Diag.log(
+                    source,
+                    "rotate 异常：" + t.javaClass.simpleName + " " + t.message
                 )
             }
         }.start()
