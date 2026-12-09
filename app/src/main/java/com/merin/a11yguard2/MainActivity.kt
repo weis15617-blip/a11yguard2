@@ -291,11 +291,76 @@ class MainActivity : AppCompatActivity() {
     /** 服务页卡片原地刷新注册表：comp -> (最新行数据 -> 更新卡片开关状态)。 */
     private val svcCardRefreshers = LinkedHashMap<String, (SvcRow) -> Unit>()
 
+    /**
+     * 服务页卡片视图注册表：comp -> 卡片。
+     *
+     * 2026-12-09 稳定性体检加。为了让「点完开关立刻变色」能只查这一个
+     * 组件，而不必重新扫一遍全表（SvcRepo.all() 要 78 次 IPC + 44 次
+     * 图标解码）。见 refreshServiceCardNow。
+     */
+    private val svcCardViews = LinkedHashMap<String, ServiceToggleView>()
+
+    /**
+     * 点完某个服务开关后，立刻把这**一张**卡片的显示状态刷成最新。
+     *
+     * ══════════════════════════════════════════════════════════════════
+     * 为什么需要它（用户原话：「这些都是 3 秒」）
+     * ══════════════════════════════════════════════════════════════════
+     *
+     * 原来点开关 → toggleService 起线程 → afterToggle 回主线程 →
+     * 但 afterToggle 只 refreshState()（首页那几个大字），**服务卡片
+     * 一个字都不动**。卡片要等 stateWatcher 每 3000ms 跑一次
+     * stateSignature() 发现 settings 变了，才走 fillServices() 重画。
+     *
+     * 于是用户的体感就是：点一下，手指抬起来，屏幕上那个圈纹丝不动，
+     * 数到「三」才变。这不是"慢"，是界面根本没在响应用户的操作。
+     *
+     * 修法：点完只查这一个组件（SvcRepo.isEnabled，1 次 settings 读取），
+     * 直接改卡片状态。不扫表、不重建、不动滚动位置。
+     *
+     * @param comp 刚被点击的组件
+     * @param hint 后端已经明确知道的新状态；null 表示要自己查一次
+     */
+    private fun refreshServiceCardNow(comp: String, hint: Boolean? = null) {
+        val view = svcCardViews[comp] ?: return
+        val on = hint ?: runCatching { SvcRepo.isEnabled(this, comp) }.getOrDefault(view.on)
+        if (view.on != on) view.on = on
+        view.locked = AppSettings.isLocked(this, comp)
+
+        // 计数行同步（「共 N 个服务 · 已开启 M」）。
+        //
+        // 注意：这里不能用 svcRenderedComps。折叠「其他辅助功能」时它只含
+        // 读屏组件（见 fillServicesGrouped 末尾），拿它当分母会把「共 45 个
+        // 服务」错写成「共 11 个服务」。所以用上一次渲染的完整行数据。
+        //
+        // 也不重新扫表：只是把 changed 的那一行换成已知的新状态，纯内存计算。
+        if (::svcCount.isInitialized && svcRenderedRows.isNotEmpty()) {
+            val rowsNow = svcRenderedRows.map { r ->
+                if (SvcRepo.normalize(r.comp) == SvcRepo.normalize(comp)) r.copy(enabled = on) else r
+            }
+            svcCount.text = "共 ${rowsNow.size} 个服务 · 已开启 ${rowsNow.count { it.enabled }}"
+        }
+
+        // 指纹同步，避免 stateWatcher 下一轮又当成「外部变化」再刷一遍
+        lastStateSignature = stateSignature()
+    }
+
     /** 服务页当前实际渲染的卡片组件集合（局部刷新判定用）。 */
     private var svcRenderedComps: Set<String> = emptySet()
 
+    /**
+     * 服务页上一次渲染用的**完整**行数据（不含折叠过滤）。
+     *
+     * 只用来算计数行「共 N 个服务 · 已开启 M」。svcRenderedComps 在
+     * 「其他辅助功能」折叠时只含读屏组件，当分母会算错，所以单独留一份。
+     */
+    private var svcRenderedRows: List<SvcRow> = emptyList()
+
     /** 服务页渲染时的「其他辅助功能」折叠状态。 */
     private var svcRenderedFold = false
+
+    /** 服务页渲染时的「辅助服务」折叠状态（2026-12-09）。 */
+    private var svcRenderedAuxFold = false
 
     /** 本次渲染 svcList 的实例：局部刷新只在同一个实例上生效。 */
     private var svcRenderedList: LinearLayout? = null
@@ -1038,6 +1103,8 @@ class MainActivity : AppCompatActivity() {
                         on = row.enabled
                         locked = AppSettings.isLocked(this@MainActivity, row.comp)
                     }
+                    // 同时登记视图本身，供「点完立刻刷新」只查这一个组件
+                    svcCardViews[r.comp] = this
                 }
                 onToggle = {
                     // 点击时读实时状态：卡片可能被原地刷新过，
@@ -1092,7 +1159,12 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val res = ToggleRouter.toggle(this, comp, want)
             Diag.log("toggle", "target=$comp want=$want route=${res.route} clicked=${res.clicked} verify=${res.verify}")
-            runOnUiThread { afterToggle(res, want, label) }
+            runOnUiThread {
+                afterToggle(res, want, label)
+                // 服务页：点完立刻把这一张卡片刷对，不等 3 秒轮询
+                // （用户原话「这些都是 3 秒」说的就是这个等待）
+                refreshServiceCardNow(comp, if (res.ok) want else null)
+            }
         }.start()
     }
 
@@ -1494,12 +1566,34 @@ class MainActivity : AppCompatActivity() {
     /** 拿到数据后填充服务列表（在主线程调）。 */
     private fun fillServicesWith(allRows: List<SvcRow>) {
         if (!::svcList.isInitialized) return
+        // ══════════════════════════════════════════════════════════════
+        // 排序必须稳定：只有「置顶」和「名字」两个键，绝不能用 enabled
+        // ══════════════════════════════════════════════════════════════
+        //
+        // 2026-12-09 稳定性体检实测发现的问题：
+        //
+        // 原来是 .thenByDescending { it.enabled } —— 开一个服务，它立刻跳到
+        // 最前面；关一个，它立刻跳回后面。**整块网格跟着重排。**
+        //
+        // 对本 App 的用户这是致命的：盲人靠「第几个位置」记路，读屏焦点
+        // 也在那个位置上。点开第三个，第三个位置换成了别的服务，下一次
+        // 长按/双击就点到别的服务上去了。
+        //
+        // 实测复现：点「无障碍守护·点按代理」之后，读屏软件区第一行从
+        // 「解说Max / Backtalk / SandFly」变成「Backtalk / SandFly /
+        // Talk Forward」，手指还停在原位，再点就误关了「心智低视力助手」。
+        //
+        // 修法：去掉 enabled 这个排序键。开/关状态本来就由卡片自己表达 ——
+        // 已开启是粉色实心圈，未开启是灰色细圈，读屏也会念出来，不需要靠
+        // 「排到前面」再表达一次。
+        //
+        // 稳定性 > 排序便利。位置一旦定了，就永远不动。
         val rows = allRows
             .filter { it.label.isNotBlank() && it.comp.contains('/') }
             .sortedWith(
                 compareByDescending<SvcRow> { isPinned(it.comp, it.pkg) }
-                    .thenByDescending { it.enabled }
                     .thenBy { it.label.lowercase() }
+                    .thenBy { it.comp.lowercase() }   // 同名兜底，保证全序
             )
 
         // ══ 局部刷新（2026-12-09）══
@@ -1511,19 +1605,25 @@ class MainActivity : AppCompatActivity() {
         // 开/关状态与计数行，滚动位置和读屏焦点都不动。
         // 列表真的变了（装/卸应用、折叠展开、隐藏项变化）才重建。
         val othersOpen = AppSettings.othersExpanded(this)
-        val visibleComps = if (othersOpen) {
-            rows.map { it.comp }.toSet()
-        } else {
-            rows.filter { AssistantBridge.isScreenReaderComp(it.comp) }
-                .map { it.comp }.toSet()
-        }
+        val auxOpen = AppSettings.auxReaderExpanded(this)
+        // 必须和 fillServicesGrouped 用同一套分组，否则这里算出来的可见集合
+        // 和实际渲染的对不上 → 局部刷新永远不命中 → 每次刷新都整页重建。
+        val visibleComps = rows.filter {
+            when {
+                AssistantBridge.isAuxReaderComp(it.comp) -> auxOpen
+                AssistantBridge.isScreenReaderComp(it.comp) -> true
+                else -> othersOpen
+            }
+        }.map { it.comp }.toSet()
         if (rows.isNotEmpty() &&
             svcCardRefreshers.isNotEmpty() &&
             svcRenderedList === svcList &&
             othersOpen == svcRenderedFold &&
+            auxOpen == svcRenderedAuxFold &&
             visibleComps == svcRenderedComps
         ) {
             rows.forEach { row -> svcCardRefreshers[row.comp]?.invoke(row) }
+            svcRenderedRows = rows
             if (::svcCount.isInitialized) {
                 svcCount.text = "共 ${rows.size} 个服务 · 已开启 ${rows.count { it.enabled }}"
             }
@@ -1574,21 +1674,46 @@ class MainActivity : AppCompatActivity() {
     private fun fillServicesGrouped(rows: List<SvcRow>) {
         // 旧卡片引用先作废（局部刷新注册表在下面重建）
         svcCardRefreshers.clear()
+        svcCardViews.clear()
 
         // 按组件判断（不是包名）—— 同一个包里混着读屏和辅助服务
-        val readers = rows.filter { AssistantBridge.isScreenReaderComp(it.comp) }
+        val readersAll = rows.filter { AssistantBridge.isScreenReaderComp(it.comp) }
         val others = rows.filter { !AssistantBridge.isScreenReaderComp(it.comp) }
 
+        // ══ 辅助服务折叠（2026-12-09）══
+        //
+        // 用户反馈：「只有第一个是主程序，其他两个都是辅助的，没有用，
+        //   打开也开启不了读屏软件……让他们三个一起开启，但是只显示一个，
+        //   那两个可以折叠起来。」（心智无障碍手机助手）
+        //   「天坦辅助服务……开启是没有声音的，所以说它只能跟着主程序
+        //   绑定开启。」（天坦读屏）
+        //
+        // 读屏区只放主程序；辅助服务收进下面的折叠区。
+        // 注意这里**不改** isScreenReaderComp —— 它还被关读屏、互斥、
+        // 静默共 30 处调用，改了会让辅助服务在切换时残留。
+        val readers = readersAll.filter { !AssistantBridge.isAuxReaderComp(it.comp) }
+        val auxReaders = readersAll.filter { AssistantBridge.isAuxReaderComp(it.comp) }
+
         val othersOpen = AppSettings.othersExpanded(this)
+        val auxOpen = AppSettings.auxReaderExpanded(this)
 
         if (readers.isNotEmpty()) {
-            svcList.addView(sectionTitle("读屏软件（${readers.size}）"))
+            svcList.addView(sectionTitle("读屏软件(${readers.size})"))
             addServiceGrid(svcList, readers, 80f, track = true)
+        }
+
+        if (auxReaders.isNotEmpty()) {
+            svcList.addView(foldHeader(
+                title = "辅助服务(${auxReaders.size})",
+                isOpen = auxOpen,
+                hint = "辅助服务"
+            ) { AppSettings.setAuxReaderExpanded(this, !AppSettings.auxReaderExpanded(this)); fillServices() })
+            if (auxOpen) addServiceGrid(svcList, auxReaders, 80f, track = true)
         }
 
         if (others.isNotEmpty()) {
             svcList.addView(foldHeader(
-                title = "其他辅助功能（${others.size}）",
+                title = "其他辅助功能(${others.size})",
                 isOpen = othersOpen,
                 hint = "其他辅助功能"
             ) { AppSettings.setOthersExpanded(this, !AppSettings.othersExpanded(this)); fillServices() })
@@ -1596,9 +1721,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         // 记录本次实际渲染的卡片集合 + 折叠状态，供局部刷新判定
-        svcRenderedComps = (if (othersOpen) rows else readers).map { it.comp }.toSet()
+        val shown = ArrayList<SvcRow>(rows.size)
+        shown.addAll(readers)
+        if (auxOpen) shown.addAll(auxReaders)
+        if (othersOpen) shown.addAll(others)
+        svcRenderedComps = shown.map { it.comp }.toSet()
         svcRenderedFold = othersOpen
+        svcRenderedAuxFold = auxOpen
         svcRenderedList = svcList
+        svcRenderedRows = rows
     }
 
     /** 折叠分组标题：整行可点，读屏会念出展开状态与数量。 */
@@ -1642,8 +1773,10 @@ class MainActivity : AppCompatActivity() {
     private fun showRotatePicker() {
         Thread {
             val all = runCatching { SvcRepo.all(this) }.getOrDefault(emptyList())
+            // 排除辅助服务：它们单独开起来没有声音，轮过来等于失声。
             val readers = all
                 .filter { it.label.isNotBlank() && AssistantBridge.isScreenReaderComp(it.comp) }
+                .filter { !AssistantBridge.isAuxReaderComp(it.comp) }
                 .sortedBy { it.label.lowercase() }
             runOnUiThread { buildRotateDialog(readers) }
         }.start()

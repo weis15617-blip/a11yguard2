@@ -1,4 +1,4 @@
-﻿package com.merin.a11yguard2
+package com.merin.a11yguard2
 
 import android.content.Context
 
@@ -82,7 +82,8 @@ object ToggleRouter {
         ctx: Context,
         comp: String,
         want: Boolean,
-        bypassLock: Boolean = false
+        bypassLock: Boolean = false,
+        expandAux: Boolean = true
     ): ToggleResult {
         // 加锁 = 硬拒绝关闭：任何入口（UI / 自检 / 复活）都不能走到写 secure settings 这一步
         if (!bypassLock &&
@@ -145,6 +146,34 @@ object ToggleRouter {
                 if (!want && AssistantBridge.isScreenReaderComp(comp)) {
                     val killed = ReaderGate.killIfStale(ctx, comp)
                     Diag.log("route", "close 后清残留 $comp killed=$killed")
+                }
+
+                // ══ 辅助服务跟随（2026-12-09）══
+                //
+                // 用户反馈：心智无障碍手机助手 / 天坦读屏 都是
+                // 「一个主程序 + 若干个辅助服务」，辅助服务单独开起来
+                // 没有声音，必须跟着主程序一起开才有用。
+                //
+                // 之前只开主程序 → 低视力助手、天坦辅助服务一直是关的，
+                // 用户在列表里看到它们「未开启」，手动开也开不出声音。
+                //
+                // 只在开关主程序时跟随；开关辅助服务本身不再往回展开
+                // （expandAux=false），避免两个辅助服务互相递归。
+                if (expandAux && res.ok && AssistantBridge.isScreenReaderComp(comp) &&
+                    !AssistantBridge.isAuxReaderComp(comp)
+                ) {
+                    val aux = AssistantBridge.knownAuxOfSamePkg(comp)
+                    for (a in aux) {
+                        if (a == SvcRepo.normalize(comp)) continue
+                        val r = runCatching {
+                            toggle(ctx, a, want, bypassLock, expandAux = false)
+                        }.getOrNull()
+                        Diag.log(
+                            "route",
+                            "aux跟随 " + (if (want) "开" else "关") + " $a → " +
+                                (r?.let { "ok=${it.ok} route=${it.route}" } ?: "异常")
+                        )
+                    }
                 }
 
                 confirmAfterToggle(ctx, want)

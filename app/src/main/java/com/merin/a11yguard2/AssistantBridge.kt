@@ -296,6 +296,118 @@ object AssistantBridge {
         return false
     }
 
+    // ════════════════════════════════════════════════════════════════
+    //  读屏分组：同一个读屏软件的「主程序 + 辅助服务」
+    // ════════════════════════════════════════════════════════════════
+    //
+    // 2026-12-09 用户反馈（原话）：
+    //   「只有第一个是主程序，其他两个都是辅助的，没有用，打开也开启不了
+    //     读屏软件。所以说他们三个是一起的……让他们三个一起开启，
+    //     但是只显示一个，那两个可以折叠起来。」
+    //   「天坦读屏 + 天坦辅助服务……它也开启，但是开启是没有声音的，
+    //     所以说它只能跟着主程序绑定开启。」
+    //
+    // 实测（本机 ColorOS，设备 192.168.31.204:5555）：
+    //   心智无障碍手机助手 com.aaa.xzhd.xzreader.voiceback
+    //     · prudence.reader.TalkBackService      主程序（有声音）
+    //     · prudence.reader.TouchBackService     低视力助手（辅助，无声）
+    //     · marvin.talkback.TalkBackService      助手辅助服务（辅助，无声）
+    //   天坦读屏 com.android.tback
+    //     · net.tatans.soundback.SoundBackService 主程序（有声音）
+    //     · marvin.talkback.TalkBackService       辅助服务（辅助，无声）
+    //
+    // 为什么不改 isScreenReaderComp：那个函数被 30 处调用（关读屏、互斥、
+    // 静默都要靠它认出辅助服务才会一起关掉）。改它会让辅助服务变成「非读屏」，
+    // 切换时残留不关 → 两个读屏同时响。所以这里只**加一层分组标记**，
+    // 显示和开关用分组，互斥和关闭仍用原判定。
+
+    /**
+     * 已知的「辅助服务」组件：自己开起来没有声音，必须跟着同包的主程序一起开。
+     *
+     * 只登记**实测确认无声**的。没登记的第三方辅助服务不会被误折叠，
+     * 最坏情况是它单独显示一张卡片 —— 比把真读屏折叠掉安全得多。
+     */
+    private val AUX_READER_COMPS: List<String> = listOf(
+        // 心智：低视力助手 + 助手辅助服务
+        "com.aaa.xzhd.xzreader.voiceback/com.prudence.reader.TouchBackService",
+        "com.aaa.xzhd.xzreader.voiceback/com.google.android.marvin.talkback.TalkBackService",
+        // 天坦：辅助服务
+        "com.android.tback/com.google.android.marvin.talkback.TalkBackService"
+    )
+
+    /** 该包是不是「自己就是 TalkBack 本尊」——它的 marvin.talkback.TalkBackService 是主程序，不是辅助。 */
+    private const val TALKBACK_PKG = "com.google.android.marvin.talkback"
+
+    /**
+     * 这个组件是不是「辅助服务」（跟着主程序起，本身不发声）。
+     *
+     * 判定：
+     *   ① 精确命中 [AUX_READER_COMPS] → 是
+     *   ② 第三方读屏包里的 marvin.talkback.TalkBackService（如沙蝇/回话除外，
+     *      它们这个类就是主程序，已在 READER_COMPS 里）→ 是
+     *   ③ 其余 → 否
+     */
+    fun isAuxReaderComp(comp: String): Boolean {
+        val norm = SvcRepo.normalize(comp)
+        val pkg = norm.substringBefore('/')
+        val cls = norm.substringAfter('/', "")
+
+        if (AUX_READER_COMPS.any { SvcRepo.normalize(it) == norm }) return true
+
+        // 已经是主程序的，绝不判成辅助（沙蝇 / 回话 / TalkForward 走这条）
+        if (READER_COMPS.any { SvcRepo.normalize(it) == norm }) return false
+
+        if (pkg != TALKBACK_PKG && cls.equals("com.google.android.marvin.talkback.TalkBackService", true)) {
+            // 同包里有主程序才算辅助；没有主程序的孤立组件不动它
+            return primaryReaderOf(norm) != null
+        }
+
+        return false
+    }
+
+    /**
+     * 这个组件所属读屏的**主程序**组件。
+     *
+     * 主程序 = 同包里登记在 [READER_COMPS] 的那个；没登记则返回 null。
+     * 自己就是主程序时返回自己。
+     */
+    fun primaryReaderOf(comp: String): String? {
+        val norm = SvcRepo.normalize(comp)
+        val pkg = norm.substringBefore('/')
+        return READER_COMPS
+            .map { SvcRepo.normalize(it) }
+            .firstOrNull { it.substringBefore('/') == pkg }
+    }
+
+    /**
+     * 不扫系统，直接从已知表里取同包的辅助服务。
+     *
+     * 给 [ToggleRouter] 用：开关一个读屏时顺手把同包的辅助服务一起开关，
+     * 不能为此再扫一次全表（78 次 IPC + 44 次图标解码）。
+     * 表里没有的第三方辅助服务不会跟 —— 宁可漏跟，也不误伤。
+     */
+    fun knownAuxOfSamePkg(comp: String): List<String> {
+        val pkg = SvcRepo.normalize(comp).substringBefore('/')
+        return AUX_READER_COMPS
+            .map { SvcRepo.normalize(it) }
+            .filter { it.substringBefore('/') == pkg }
+            .distinct()
+    }
+
+    /**
+     * 找出某个主程序要一起开关的辅助服务。
+     *
+     * 只从 [allComps] 里挑，不自己扫系统 —— 调用方通常已经有全量列表。
+     */
+    fun auxCompsOfPrimary(primary: String, allComps: Collection<String>): List<String> {
+        val p = SvcRepo.normalize(primary)
+        val pkg = p.substringBefore('/')
+        return allComps
+            .map { SvcRepo.normalize(it) }
+            .filter { it != p && it.substringBefore('/') == pkg && isAuxReaderComp(it) }
+            .distinct()
+    }
+
         val KNOWN_ASSISTANT_PKGS: List<String> = listOf(
         // ══ 国内读屏软件（用户要求默认加上）══
         "com.android.tback",                    // 天坦读屏

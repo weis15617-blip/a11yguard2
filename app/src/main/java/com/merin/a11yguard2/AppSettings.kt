@@ -1323,6 +1323,23 @@ object AppSettings {
         p(ctx).edit().putBoolean("svc_others_expanded", v).apply()
     }
 
+    /**
+     * 「辅助服务」折叠区是否展开。默认折叠。
+     *
+     * 2026-12-09 用户反馈：心智无障碍手机助手有两个辅助服务、天坦读屏有一个，
+     * 它们单独开起来没有声音，只在读屏区显示一个主程序就够，
+     * 剩下的要能折叠起来（「折叠了也不碍事」）。
+     *
+     * 默认折叠而不是展开：辅助服务是用户手动才需要看的，
+     * 默认展开会让读屏区多出三张永远不该点的卡片。
+     */
+    fun auxReaderExpanded(ctx: Context): Boolean =
+        p(ctx).getBoolean("svc_aux_expanded", false)
+
+    fun setAuxReaderExpanded(ctx: Context, v: Boolean) {
+        p(ctx).edit().putBoolean("svc_aux_expanded", v).apply()
+    }
+
     // ---------- 服务隐藏 ----------
 
     /**
@@ -1419,6 +1436,10 @@ fun hiddenSvcList(ctx: Context): List<String> {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .filter { !isPlaceholderComp(ctx, it) }
+            // 辅助服务不参与轮询：它们单独开起来没有声音（天坦辅助服务、
+            // 心智低视力助手、助手辅助服务），轮过去等于把用户弄失声。
+            // 它们靠 ToggleRouter 跟随主程序一起开关，不需要自己进轮询表。
+            .filter { !AssistantBridge.isAuxReaderComp(it) }
     }
 
     /**
@@ -1450,7 +1471,9 @@ fun hiddenSvcList(ctx: Context): List<String> {
         //
         // 真 TalkBack 不受影响：包名是 com.google.android.marvin.talkback，
         // 不是我们的包，isPlaceholderComp 返回 false。
-        val cleaned = list.filter { !isPlaceholderComp(ctx, it) }
+        val cleaned = list
+            .filter { !isPlaceholderComp(ctx, it) }
+            .filter { !AssistantBridge.isAuxReaderComp(it) }
         if (cleaned.size != list.size) {
             Diag.log("rotate", "写入时过滤掉 " + (list.size - cleaned.size) + " 个占位条目")
         }
