@@ -176,6 +176,42 @@ object ReaderSwitchGuard {
         engine
     }
 
+    /**
+     * 预热 TTS 引擎（2026-12-10）。
+     *
+     * 引擎初始化是异步的，首次 announce 要等 200-800ms 才能出声，
+     * 而用户按手势切读屏时最需要的就是即时反馈。
+     *
+     * 在 App 启动 / 守护服务起来时提前调一次，把这份延迟挪到
+     * 用户还没操作的时候。不播报任何内容 —— 只创建引擎、等它就绪。
+     *
+     * 失败无所谓（设备没装 TTS 引擎时本来也播不出来），
+     * 后续 announce 会再试一次。
+     */
+    fun warmUp(ctx: Context) {
+        runCatching {
+            val app = ctx.applicationContext ?: ctx
+            mainHandler.post {
+                runCatching {
+                    val e = ensureTts(app)
+                    if (e != null && ttsReady) {
+                        // 就绪后把语言/语速设好，省掉首次 announce 里的两次 setter
+                        runCatching {
+                            e.language = java.util.Locale.CHINA
+                            e.setSpeechRate(1.0f)
+                        }
+                        Diag.log("switchguard", "TTS 已预热")
+                    }
+                    // 预热完也要排空闲释放，别一直占着引擎
+                    mainHandler.removeCallbacks(ttsIdle)
+                    mainHandler.postDelayed(ttsIdle, TTS_IDLE_MS)
+                }
+            }
+        }.onFailure {
+            Diag.log("switchguard", "TTS 预热失败：" + it.javaClass.simpleName)
+        }
+    }
+
     fun announce(ctx: Context, text: String) {
         runCatching {
             mainHandler.removeCallbacks(ttsIdle)

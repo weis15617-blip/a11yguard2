@@ -167,6 +167,7 @@ object UpdateUi {
             return
         }
         Thread {
+          try {
             val r = UpdateChecker.check(act, src)
             AppSettings.setLastUpdateCheckAt(act, System.currentTimeMillis())
             Handler(Looper.getMainLooper()).post {
@@ -181,6 +182,10 @@ object UpdateUi {
                     }
                 }
             }
+          } catch (t: Throwable) {
+            Diag.log("update", "检查更新线程异常：" + t.javaClass.simpleName + " " + t.message)
+            if (manual) runCatching { toast(act, "检查失败：" + t.javaClass.simpleName) }
+          }
         }.start()
     }
 
@@ -213,6 +218,7 @@ object UpdateUi {
         if (last > 0 && System.currentTimeMillis() - last < AUTO_INTERVAL_MS) return
 
         Thread {
+          try {
             val src = AppSettings.updateSource(act)
             val r = UpdateChecker.check(act, src)
             AppSettings.setLastUpdateCheckAt(act, System.currentTimeMillis())
@@ -233,6 +239,9 @@ object UpdateUi {
                 if (act.isFinishing || act.isDestroyed) return@post
                 showDialog(act, info, manual = false)
             }
+          } catch (t: Throwable) {
+            Diag.log("update", "自动检查线程异常：" + t.javaClass.simpleName + " " + t.message)
+          }
         }.start()
     }
 

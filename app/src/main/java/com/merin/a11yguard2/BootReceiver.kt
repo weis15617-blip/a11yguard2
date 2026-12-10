@@ -17,7 +17,12 @@ class BootReceiver : BroadcastReceiver() {
         DaemonService.start(context)
         // 占位开关跨重启保持：Settings 本身会持久化，这里只处理被系统/设置页清掉的情况
         if (TalkBackPlace.isOn(context)) {
-            Thread { TalkBackPlace.reconcile(context, "boot") }.start()
+            Thread {
+            // BootReceiver 的线程一旦抛异常，进程会在开机瞬间直接死掉，
+            // 而且 AMS 不会重试广播 —— 表现为「重启后守护没起来」。
+            runCatching { TalkBackPlace.reconcile(context, "boot") }
+                .onFailure { Diag.log("tbplace", "boot reconcile 异常：" + it.javaClass.simpleName) }
+        }.start()
         }
         if (SvcRepo.prefs(context).getBoolean("desired_on", false)) {
             Keepalive.start(context, boot = true)

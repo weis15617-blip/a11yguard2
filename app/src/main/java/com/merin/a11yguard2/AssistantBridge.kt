@@ -1085,13 +1085,10 @@ object AssistantBridge {
      */
     private val fireLock = Any()
 
-    /**
-     * 每个关键词的「额额静默到期时刻」。
-     *
-     * toggle 会改变系统状态，界面刷新可能再次触发同一个词。
-     * 用这个字段做额外静默，不去污染 keywordLastAt。
-     */
-    private val silenceUntilAt = HashMap<String, Long>()
+    // 2026-12-10 清理：这里原来有一个 silenceUntilAt: HashMap<String, Long>，
+    // 注释说是「每个关键词的额外静默到期时刻」，但全项目只有声明、从未读写。
+    // 去重实际靠 keywordLastAt + CROSS_KEYWORD_GAP_MS 两层就够了，
+    // 这个字段是早期方案留下的残骸，已删。
 
         // ══════════ 语音播报完成检测（参照 VoiceTrigger）══════════
     //

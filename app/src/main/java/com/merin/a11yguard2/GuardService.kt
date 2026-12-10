@@ -110,6 +110,9 @@ class GuardService : Service() {
         }
         goForeground()
         BackTapRuntime.acquire(this, BackTapRuntime.OWNER_FGS)
+        // 守护进程常驻，预热 TTS 比 MainActivity 更可靠
+        // （用户切读屏时 App 通常不在前台）
+        runCatching { ReaderSwitchGuard.warmUp(this) }
 
         // 屏幕状态监听：锁屏时停止语音识别（省电）
         // 首次升级：写入默认隐藏列表（只一次）
@@ -652,6 +655,23 @@ class GuardService : Service() {
             consecutiveFails.remove(comp)
         } else {
             consecutiveFails[comp] = (consecutiveFails[comp] ?: 0) + 1
+
+            // ══ 失败后清残留（2026-12-10）══
+            //
+            // toggle 可能已经把这个组件写进 enabled_accessibility_services
+            // 只是没绑定成功（ColorOS 延迟绑定 / 被标记 Crashed）。
+            // 若不管它，等系统稍后真把它绑上，就会出现「两个读屏同时朗读」。
+            //
+            // 但这里**必须加守卫**，不能无条件关：
+            // 守护服务的职责是「把该开的开起来」。如果它也开始盲目关服务，
+            // 一旦判断出错就变成「守护把用户正在用的读屏关掉」，
+            // 那比残留一个没绑上的服务严重得多。
+            //
+            // 守卫条件（两条同时满足才清，否则一律不动）：
+            //   ① 这个组件确实在 settings 里（写进去了才有残留可言）
+            //   ② 除它之外**已有别的读屏在跑**（关掉它不会让你失声）
+            // 少任何一条都跳过 —— 宁可残留，也不能把唯一的读屏关掉。
+            cleanupFailedResidue(comp)
         }
         Diag.log("fgs", "repair ${res.logLine()}")
         if (locked) {
@@ -665,6 +685,55 @@ class GuardService : Service() {
         }
         Diag.log("keep", "restore reason=$healReason target=${SvcRepo.normalize(comp)} ok=${res.ok}")
         return res.ok
+    }
+
+    /**
+     * 清理「toggle 写进了 settings 但没绑定成功」的残留组件。
+     *
+     * ══ 为什么需要（2026-12-10）══
+     *
+     * restoreOne 的失败分支原来只记 consecutiveFails，不碰 settings。
+     * 而 toggle 失败时可能已经把组件写进 enabled_accessibility_services ——
+     * 等 ColorOS 稍后真把它绑上，就变成两个读屏同时朗读。
+     *
+     * ══ 为什么必须加两道守卫 ══
+     *
+     * 守护服务的本职是「把该开的开起来」。如果它开始盲目关服务，
+     * 一旦判断出错就变成「守护把用户正在用的读屏关掉」——
+     * 那比残留一个没绑上的服务严重得多。
+     *
+     * 所以只在**同时**满足下面两条时才清：
+     *   ① comp 确实在 settings 里（没写进去就无残留可言）
+     *   ② 除它以外已有别的读屏在跑（关它绝不会让你失声）
+     * 少任何一条都直接跳过。
+     */
+    private fun cleanupFailedResidue(comp: String) {
+        runCatching {
+            val norm = SvcRepo.normalize(comp)
+            // 守卫①：只在「读屏」上做。非读屏服务（我们的守护/点按代理、
+            // 用户加的辅助服务）本来就不参与互斥，一律不碰。
+            if (!AssistantBridge.isScreenReaderComp(norm)) return
+            // 守卫②：settings 里得真有它
+            if (!SvcRepo.isEnabled(this, norm)) return
+            // 守卫③：必须有别的读屏在跑，否则关完就没人朗读了
+            val others = SvcRepo.enabledComps(this)
+                .filter { AssistantBridge.isScreenReaderComp(it) }
+                .filter { it != norm }
+            if (others.isEmpty()) {
+                Diag.log("keep", "残留清理跳过 target=$norm：除它之外没有其他读屏在跑")
+                return
+            }
+            // 走 ReaderGate 的关闭通道（bypassLock + 整包族清理）。
+            // 这里只关这一个包族，用 enforce 保留 others.first() 即可。
+            Diag.log(
+                "keep",
+                "残留清理 target=$norm（另有 " + others.size + " 个读屏在跑：" +
+                    others.joinToString(",") + "）"
+            )
+            ReaderGate.enforce(this, others.first(), "guard-residue")
+        }.onFailure {
+            Diag.log("keep", "残留清理异常：" + it.javaClass.simpleName)
+        }
     }
 
     /** 只在本服务存活期间做定时；不写 AlarmManager，因此不会出现“自我续期”的闹钟。 */

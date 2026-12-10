@@ -259,6 +259,12 @@ class MainActivity : AppCompatActivity() {
             runCatching { UpdateUi.checkOnLaunch(this) }
         }, 1500)
 
+        // 预热 TTS：切读屏时的播报要即时，引擎初始化 200-800ms
+        // 不能等用户按了手势才开始。放后台，不挡首屏。
+        Thread {
+            runCatching { ReaderSwitchGuard.warmUp(this) }
+        }.start()
+
         Diag.log("app", "onCreate " + runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
         }.getOrDefault("?"))
@@ -1276,6 +1282,7 @@ class MainActivity : AppCompatActivity() {
         if (comp == TapAgentService.COMP) prefs.edit().putBoolean("tap_desired_on", want).apply()
         if (::summary.isInitialized && comp == GuardA11yService.COMP) summary.text = "正在切换…"
         Thread {
+          try {
             val res = ToggleRouter.toggle(this, comp, want)
             Diag.log("toggle", "target=$comp want=$want route=${res.route} clicked=${res.clicked} verify=${res.verify}")
             runOnUiThread {
@@ -1284,6 +1291,10 @@ class MainActivity : AppCompatActivity() {
                 // （用户原话「这些都是 3 秒」说的就是这个等待）
                 refreshServiceCardNow(comp, if (res.ok) want else null)
             }
+          } catch (t: Throwable) {
+            Diag.log("toggle", "toggleService 线程异常：" + t.javaClass.simpleName + " " + t.message)
+            runCatching { runOnUiThread { refreshState() } }
+          }
         }.start()
     }
 
@@ -1373,6 +1384,7 @@ class MainActivity : AppCompatActivity() {
         if (::summary.isInitialized) summary.text = "正在切换…"
 
         Thread {
+          try {
             // 先切守护，再切点按代理（顺序无所谓，但都要做）
             val wantGuard = want
             val wantTap = want
@@ -1394,6 +1406,10 @@ class MainActivity : AppCompatActivity() {
                 afterToggle(resGuard, want, "无障碍守护")
                 refreshState()
             }
+          } catch (t: Throwable) {
+            Diag.log("toggle", "bigToggle 线程异常：" + t.javaClass.simpleName + " " + t.message)
+            runCatching { runOnUiThread { refreshState() } }
+          }
         }.start()
     }
 
@@ -2161,41 +2177,15 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- 手势（音量键 / 摇一摇 / 锁屏动作） ----------
 
-    // ---------- 语音 ----------
-
-
-
-    /**
-     * 唤醒灵敏度三档。
-     *
-     * 用户反馈"误触率太高"，给三档自己权衡：
-     *   严格 0.40 — 误触极少，要说得清楚
-     *   标准 0.25 — 默认
-     *   宽松 0.12 — 好说，但容易误触
-     */
-    private fun showSensitivity() {
-        val levels = arrayOf(
-            AppSettings.SENS_STRICT to "严格（不易误触，要说清楚）",
-            AppSettings.SENS_NORMAL to "标准（推荐）",
-            AppSettings.SENS_LOOSE to "宽松（好识别，可能误触）",
-        )
-        val cur = AppSettings.voiceSensitivity(this)
-        val curIdx = levels.indexOfFirst { it.first == cur }.coerceAtLeast(0)
-
-        android.app.AlertDialog.Builder(this)
-            .setTitle("唤醒灵敏度")
-            .setMessage("误触多就选严格；说了不反应就选宽松。\n改完需要重新开启语音。")
-            .setSingleChoiceItems(
-                levels.map { it.second }.toTypedArray(), curIdx
-            ) { d, which ->
-                AppSettings.setVoiceSensitivity(this, levels[which].first)
-                d.dismiss()
-                toast("已设为${levels[which].second}")
-                invalidateCurrentPage()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
+    // ---------- 语音（已移除）----------
+    //
+    // 2026-12-10 清理：这里原来有 showSensitivity()（唤醒灵敏度三档对话框）。
+    // 语音识别方案在 3.4.0 重构时就已经删掉了，这个对话框全项目零调用点，
+    // 属于纯死代码；用户也明确说过「语音早不用了」。
+    //
+    // 保留这段注释是为了说明「这里曾经有什么」—— 如果以后要重新加语音，
+    // 别又从零摸一遍（AppSettings 里 voiceSensitivity / setVoiceSensitivity
+    // 以及 SENS_STRICT/SENS_NORMAL/SENS_LOOSE 三个常量仍在，只是没人用）。
 
     private fun pageGestures(): View {
         val ll = column()
@@ -3240,6 +3230,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 Thread {
+                  try {
                     val ok = TalkBackPlace.setEnabled(this@MainActivity, v, "ui")
                     runOnUiThread {
                         if (!ok) {
@@ -3251,6 +3242,10 @@ class MainActivity : AppCompatActivity() {
                             toast(if (v) "占位已开启（只影响检测，不朗读；已关闭其他读屏）" else "占位已关闭，痕迹已清理")
                         }
                     }
+                  } catch (t: Throwable) {
+                    Diag.log("tbplace", "占位切换线程异常：" + t.javaClass.simpleName)
+                    runCatching { runOnUiThread { refreshState() } }
+                  }
                 }.start()
             }
         }
@@ -3573,6 +3568,7 @@ class MainActivity : AppCompatActivity() {
         // 选择 root 方式时立刻探测一次：用户既然选了，就说明愿意接受弹窗授权
         if (mode == RouteLogic.MODE_ROOT) {
             Thread {
+              try {
                 val s = ToggleRouter.probeRoot(this)
                 runOnUiThread {
                     syncModeButtons()
@@ -3588,6 +3584,9 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 }
+              } catch (t: Throwable) {
+                Diag.log("root", "setMode 探测线程异常：" + t.javaClass.simpleName)
+              }
             }.start()
             return
         }
@@ -3693,6 +3692,7 @@ class MainActivity : AppCompatActivity() {
     private fun probeRootNow() {
         toast("正在检测 root…")
         Thread {
+          try {
             val s = ToggleRouter.probeRoot(this)
             runOnUiThread {
                 refreshState()
@@ -3705,6 +3705,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
             }
+          } catch (t: Throwable) {
+            Diag.log("root", "检测线程异常：" + t.javaClass.simpleName)
+          }
         }.start()
     }
 
@@ -3748,6 +3751,7 @@ class MainActivity : AppCompatActivity() {
     private fun doZipBackup(includeDiag: Boolean) {
         toast("正在打包…")
         Thread {
+          try {
             val r = ZipBackup.export(this, includeDiag)
             runOnUiThread {
                 if (r.ok) {
@@ -3766,6 +3770,10 @@ class MainActivity : AppCompatActivity() {
                     toast("打包失败：" + r.message)
                 }
             }
+          } catch (t: Throwable) {
+            Diag.log("zip", "打包线程异常：" + t.javaClass.simpleName + " " + t.message)
+            runCatching { runOnUiThread { toast("打包失败：" + t.javaClass.simpleName) } }
+          }
         }.start()
     }
 
@@ -3821,6 +3829,7 @@ class MainActivity : AppCompatActivity() {
     private fun doZipRestore(f: java.io.File) {
         toast("正在恢复…")
         Thread {
+          try {
             val (ok, msg) = ZipBackup.import(this, f)
             runOnUiThread {
                 MaterialAlertDialogBuilder(this)
@@ -3839,6 +3848,10 @@ class MainActivity : AppCompatActivity() {
                     .setNegativeButton("稍后", null)
                     .show()
             }
+          } catch (t: Throwable) {
+            Diag.log("zip", "恢复线程异常：" + t.javaClass.simpleName + " " + t.message)
+            runCatching { runOnUiThread { toast("恢复失败：" + t.javaClass.simpleName) } }
+          }
         }.start()
     }
 
@@ -4496,11 +4509,16 @@ class MainActivity : AppCompatActivity() {
                     .putString("pinned_pkgs", "")
                     .apply()
                 Thread {
+                  try {
                     val r = ToggleRouter.toggle(this, GuardA11yService.COMP, false)
                     runOnUiThread {
                         toast("已关闭：verify=${r.verify}")
                         refreshState()
                     }
+                  } catch (t: Throwable) {
+                    Diag.log("toggle", "关闭守护线程异常：" + t.javaClass.simpleName)
+                    runCatching { runOnUiThread { refreshState() } }
+                  }
                 }.start()
             }
             .setNegativeButton("取消", null)
