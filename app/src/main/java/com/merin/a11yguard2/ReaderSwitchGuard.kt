@@ -251,13 +251,18 @@ object ReaderSwitchGuard {
                     return@Thread
                 }
 
-                // ── ④ 关其他读屏 ──
+                // ── ④ 关其他读屏（2026-12-10 修：改走 ReaderGate）──
+                //
+                // 原实现是 others.forEach { ToggleRouter.toggle(it, false) }，
+                // 有两个洞：
+                //   ① 加锁的读屏会被 LockLogic.denyClose 拒绝关闭
+                //      → 切换后两个读屏并存（加锁语义是「防系统杀」，
+                //        不该凌驾于「用户主动切换」）
+                //   ② 只关主服务，不关旧读屏同包的伴生服务
+                //      → 旧包族残留，可能跟着一起朗读
+                // ReaderGate.enforce 两个都处理（bypassLock=true + 整包族清理）。
                 SvcRepo.invalidateAll()
-                val others = SvcRepo.all(ctx)
-                    .filter { it.enabled && AssistantBridge.isScreenReaderComp(it.comp) }
-                    .map { SvcRepo.normalize(it.comp) }
-                    .filter { it != normTarget && it !in companions }
-                others.forEach { ToggleRouter.toggle(ctx, it, false) }
+                ReaderGate.enforce(ctx, normTarget, "switchSafely:$source")
 
                 // ── ⑤ 确认目标真的绑定了 ──
                 val bound = waitBound(ctx, target)

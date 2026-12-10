@@ -107,6 +107,40 @@ object SilenceApps {
     fun isSilenced(ctx: Context): Boolean =
         savedReaders(ctx).isNotEmpty()
 
+    /**
+     * 从待恢复列表里选出「恢复后应该保留的主读屏」。
+     *
+     * 2026-12-10 稳定性体检加。背景：doRestore 会把 saved 里所有读屏都开回来
+     * （satisfied 判据要求全部恢复成功），而 saved 可能是历史脏数据，
+     * 里面有两个不同包族的读屏。全开回来之后必须收敛到一个，
+     * 否则用户会听到两路声音同时朗读。
+     *
+     * 选择优先级与 ReaderGate.sweep 保持一致：
+     *   ① 加锁的（用户明确要求「不许被关」）
+     *   ② 轮询上次停在那儿的（用户最近在用的）
+     *   ③ saved 里的第一个（兜底）
+     *
+     * @return 要保留的组件；saved 为空时返回 null
+     */
+    private fun pickRestoreKeep(ctx: Context, saved: List<String>): String? {
+        if (saved.isEmpty()) return null
+        if (saved.size == 1) return saved.first()
+
+        val locked = AppSettings.lockedComps(ctx).map { SvcRepo.normalize(it) }.toSet()
+        val rotateLast = SvcRepo.normalize(AppSettings.rotateLast(ctx))
+
+        val candidates = saved.map { SvcRepo.normalize(it) }
+        val keep = candidates.firstOrNull { it in locked }
+            ?: candidates.firstOrNull { it == rotateLast }
+            ?: candidates.first()
+        Diag.log(
+            "silence",
+            "恢复收敛选主读屏=$keep（锁定命中=${keep in locked}，" +
+                "轮询命中=${keep == rotateLast}，saved=" + candidates.size + " 个）"
+        )
+        return keep
+    }
+
     private fun savedReaders(ctx: Context): List<String> {
         val raw = SvcRepo.prefs(ctx).getString(KEY_SAVED_READERS, "").orEmpty()
         return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
@@ -319,14 +353,32 @@ object SilenceApps {
                             "恢复 " + comp + " 第" + attempt + "轮 -> " + r.logLine()
                         )
                     }
-                    // 同样用 enabledComps（只需 enabled 判定）
+                    // 同样用 enabledComps（只需 enabled 判定）。
+                    //
+                    // 2026-12-10 修：判据从「每一个都恢复成功」改成
+                    // 「至少有一个恢复成功」。
+                    //
+                    // 原来用 saved.all：saved 里只要有一个组件永远开不起来
+                    // （被系统标 Crashed、被省电策略拦下、组件名在升级后变了
+                    // 但 compExists 还能查到），satisfied 就永远 false →
+                    // 白跑 3 轮 × (toggle + 1.2 秒)，记录永不清理，
+                    // 用户每次切前台都空转一次。
+                    //
+                    // 现在的语义更贴近用户要的：**别失声**。只要有一个读屏回来了，
+                    // 用户就能听见；剩下的交给下面 pickRestoreKeep + enforce 收敛。
+                    SvcRepo.invalidateAll()
                     val running = SvcRepo.enabledComps(ctx)
                         .filter { AssistantBridge.isScreenReaderComp(it) }
-                    val satisfied = saved.all { s -> running.any { it == s } }
+                    val restored = saved.filter { s -> running.any { it == s } }
+                    val satisfied = restored.isNotEmpty()
+                    // 记录还没回来的那些，便于排查（不算失败）
+                    val stillMissing = saved.filter { it !in restored }
                     Diag.log(
                         "silence",
-                        "第" + attempt + "轮后：目标 " + saved.size + " 个，实际 " + running.size +
-                            " 个，满足=" + satisfied
+                        "第" + attempt + "轮后：目标 " + saved.size + " 个，已恢复 " +
+                            restored.size + " 个，实际在跑 " + running.size + " 个，满足=" +
+                            satisfied +
+                            (if (stillMissing.isEmpty()) "" else "，未回来=" + stillMissing.joinToString(","))
                     )
                     if (satisfied) {
                         allOk = true
@@ -336,9 +388,27 @@ object SilenceApps {
                 }
 
                 if (allOk) {
-                    // 恢复后收敛：saved 里可能有多个读屏（含历史并存），
-                    // 只保留第一个主读屏及其伴生
-                    ReaderGate.enforce(ctx, saved.first(), "silence-restore")
+                    // ══ 恢复后收敛（2026-12-10 修）══
+                    //
+                    // 关键：saved 里**可能有多个读屏**（历史脏数据 / 用户曾经
+                    // 同时开过两个）。而这里的 satisfied 判据是
+                    //     saved.all { s -> running.any { it == s } }
+                    // 要求每一个都恢复成功 —— 于是两个不同包族的读屏都会被开回来。
+                    //
+                    // 接着原来调 ReaderGate.enforce(ctx, saved.first(), ...)，
+                    // 而 enforce 的规则是「保留 keep 及其**同包族**，关掉不同包族的」。
+                    // 两个不同包族时它确实会关掉第二个 —— 但如果第二个是**加锁**的，
+                    // enforce 会 bypassLock 关掉它，用户加锁的读屏就没了；
+                    // 换个角度，若 enforce 因某种原因失败（绑定竞态、ColorOS 拦下），
+                    // 两个读屏就永久并存，用户听到两路声音。
+                    //
+                    // 现在的做法：先明确算出「主读屏应该保留谁」，再让它去收敛。
+                    // 规则与 ReaderGate.sweep 一致：加锁的 > 轮询上次的 > 第一个。
+                    val keep = pickRestoreKeep(ctx, saved)
+                    if (keep != null) {
+                        ReaderGate.enforce(ctx, keep, "silence-restore")
+                        Diag.log("silence", "恢复后收敛到 $keep（saved=${saved.size} 个）")
+                    }
                     clearSaved(ctx)
                     Diag.log("silence", "恢复成功，已清理记录")
                 } else {

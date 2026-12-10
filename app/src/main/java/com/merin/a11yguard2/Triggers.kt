@@ -288,6 +288,15 @@ object Triggers {
                 Diag.log(source, "switchReader 警告：$normTarget 未绑定，不关其他读屏")
                 // 不调 enforce：用户原来的读屏自始至终没被碰过，
                 // 最多只是「按了没反应」，不会「按了之后彻底没声音」。
+                //
+                // ══ 但必须把 target 自己关掉（2026-12-10 修）══
+                //
+                // 走到这里说明 target 的 toggle 返回了 ok（settings 已写入），
+                // 只是没绑上。原实现直接 return，settings 里就留着它 ——
+                // ColorOS 延迟绑定很常见，一旦它稍后被绑上，
+                // 用户原来的读屏 + 这个 target 同时在跑，两路声音。
+                runCatching { ToggleRouter.toggle(ctx, normTarget, false, bypassLock = true) }
+                    .onSuccess { Diag.log(source, "switchReader 已关掉未绑定的 target=$normTarget") }
                 ReaderSwitchGuard.announce(ctx, targetLabel + " 没有启动成功，已保留原来的读屏")
                 return@Thread
             }
@@ -463,6 +472,17 @@ object Triggers {
             } else {
                 // 目标没绑上：最危险情况，用户会完全失声
                 Diag.log(source, "rotate 警告：" + next + " 未绑定")
+
+                // ══ 回滚前先清掉 next（2026-12-10 修）══
+                //
+                // next 的 toggle 返回了 ok（settings 写进去了），只是没绑上。
+                // 原实现直接 toggle(current, true) 就 return，
+                // **没有把 next 关掉** —— 于是 settings 里同时有 current 和 next。
+                // 一旦 next 稍后被系统绑上（ColorOS 延迟绑定很常见），
+                // 两个读屏同时朗读，用户听到两路声音。
+                runCatching { ToggleRouter.toggle(ctx, next, false, bypassLock = true) }
+                    .onSuccess { Diag.log(source, "rotate 回滚：已关掉未绑定的 next=$next") }
+
                 if (current != null && current != next) {
                     val rb = ToggleRouter.toggle(ctx, current, true)
                     Diag.log(source, "rotate 回滚 " + current + " ok=" + rb.ok)
@@ -470,6 +490,8 @@ object Triggers {
                         ReaderSwitchGuard.waitBound(ctx, current, 2000L)
                         val curLabel = runCatching { SvcRepo.labelOf(ctx, current) }
                             .getOrDefault(current)
+                        // 回滚后再收敛一次，确保没留下第二个
+                        runCatching { ReaderGate.enforce(ctx, current, source + ":rollback") }
                         ReaderSwitchGuard.announce(
                             ctx, nextLabel + " 启动失败，已回到 " + curLabel
                         )
