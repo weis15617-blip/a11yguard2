@@ -150,9 +150,15 @@ class GuardService : Service() {
             else -> {
                 healReason = "app-start"
                 startOnceIfNeeded()
-                // 用户打开 App = 明确意图，除了补缺失还要查卡死
+                // 用户打开 App = 明确意图，除了补缺失还要查卡死。
+                // 2026-12-09 稳定性体检：postDelayed 的回调跑在主线程，
+                // 而 healIfStuck 会清空无障碍列表 + sleep(250) + 写回，
+                // 主线程会被硬阻塞；改成到点后再丢后台线程。
                 handler.postDelayed({
-                    runCatching { StuckServiceRepair.healIfStuck(this@GuardService) }
+                    Thread {
+                        runCatching { StuckServiceRepair.healIfStuck(this@GuardService) }
+                            .onFailure { Diag.log("stuck", "app-start 探针异常：" + it.javaClass.simpleName) }
+                    }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
                 }, 2000L)
             }
         }
@@ -281,11 +287,18 @@ class GuardService : Service() {
      * 语义也更对 —— 我们关心的是「最后一次变化之后 3 秒」的状态。
      */
     private val stuckProbe = Runnable {
-        runCatching {
-            if (StuckServiceRepair.healIfStuck(this@GuardService)) {
-                Diag.log("stuck", "settings-change 触发强制重绑")
-            }
-        }
+        // 2026-12-09 稳定性体检：这个 Runnable 跑在主线程 Handler 上，
+        // 而 healIfStuck → forceRebind 会「清空无障碍列表 → sleep(250) → 写回」，
+        // 期间所有读屏短暂掉线，而且这几步全是系统 IPC。
+        // 直接在主线程跑就是一次 ≥250ms 的强制阻塞，还会连带冻住第 3 秒的界面刷新。
+        // 改成丢后台线程，探针本身只负责排期。
+        Thread {
+            runCatching {
+                if (StuckServiceRepair.healIfStuck(this@GuardService)) {
+                    Diag.log("stuck", "settings-change 触发强制重绑")
+                }
+            }.onFailure { Diag.log("stuck", "探针异常：" + it.javaClass.simpleName) }
+        }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
     }
 
     private fun observe() {
@@ -302,7 +315,7 @@ class GuardService : Service() {
                 //
                 // 先移除上一个未执行的探针，只留最新一次（见 stuckProbe 注释）。
                 handler.removeCallbacks(stuckProbe)
-                handler.postDelayed(stuckProbe, 3000L)
+                handler.postDelayed(stuckProbe, STUCK_PROBE_DELAY_MS)
                 assess()
             }
         }
@@ -327,7 +340,7 @@ class GuardService : Service() {
     }
 
     private fun startOnceIfNeeded() {
-        handler.postDelayed({ assess() }, 1500L)
+        handler.postDelayed({ assess() }, FIRST_ASSESS_DELAY_MS)
     }
 
     /**
@@ -696,8 +709,6 @@ class GuardService : Service() {
             } finally {
                 handler.post { goForeground() }
             }
-            todo.forEach { comp -> restoreOne(comp, locked = locked.contains(comp)) }
-            handler.post { goForeground() }
         }.start()
     }
 
@@ -735,6 +746,24 @@ class GuardService : Service() {
 
         /** 退避上限 5 分钟 */
         const val BACKOFF_MAX_MS = 300_000L
+
+        /**
+         * settings 变化后，给系统多少时间自己把服务绑起来再判定「卡死」。
+         *
+         * 3 秒是 ColorOS 的实测下限：AccessibilityManagerService 收到
+         * settings 变化 → 解析列表 → startService → 等 onServiceConnected，
+         * 冷启动要 1-2 秒。短于此会把正常绑定中的服务误判成 Crashed，
+         * 进而触发「清空列表再写回」——那个操作会让读屏短暂掉线。
+         */
+        const val STUCK_PROBE_DELAY_MS = 3_000L
+
+        /**
+         * 进程被拉起来后，等 AccessibilityManagerService 注册完监听再评估。
+         *
+         * 太早评估会读到「settings 里有、但还没绑」的中间态；虽然 needsRepair
+         * 已经不再为这种情况写设置，但会白跑一次 IPC。
+         */
+        const val FIRST_ASSESS_DELAY_MS = 1_500L
     }
 
     /**

@@ -106,7 +106,7 @@ object ReaderSwitchGuard {
         val end = SystemClock.uptimeMillis() + timeout
         while (SystemClock.uptimeMillis() < end) {
             if (StuckServiceRepair.isBoundNow(ctx, comp)) return true
-            SystemClock.sleep(150)
+            SystemClock.sleep(BIND_POLL_MS)
         }
         return StuckServiceRepair.isBoundNow(ctx, comp)
     }
@@ -149,6 +149,18 @@ object ReaderSwitchGuard {
 
     private const val TTS_IDLE_MS = 30_000L
 
+    /**
+     * 绑定等待链路的固定等待（2026-12-09 稳定性体检抽出，**数值未动**）。
+     *
+     * · BIND_POLL_MS：问系统「这个读屏绑上了吗」的轮询粒度。
+     *   150ms 是实测下限——再密只是空转 query，读屏冷启动本身要 1-2 秒。
+     * · TTS_READY_STEP_MS：TTS 引擎异步初始化，就绪前每 50ms 复查一次，
+     *   总共最多 20 次（TTS_READY_TRIES）= 1 秒，等不到就放弃播报并释放引擎。
+     */
+    private const val BIND_POLL_MS = 150L
+    private const val TTS_READY_STEP_MS = 50L
+    private const val TTS_READY_TRIES = 20
+
     private fun ensureTts(ctx: Context): android.speech.tts.TextToSpeech? = synchronized(ttsLock) {
         ttsEngine?.let { return it }
         val app = ctx.applicationContext ?: ctx
@@ -175,8 +187,8 @@ object ReaderSwitchGuard {
                 private var tries = 0
                 override fun run() {
                     if (!ttsReady) {
-                        if (tries++ < 20) {
-                            mainHandler.postDelayed(this, 50L)
+                        if (tries++ < TTS_READY_TRIES) {
+                            mainHandler.postDelayed(this, TTS_READY_STEP_MS)
                         } else {
                             Diag.log("switchguard", "TTS 1 秒内未就绪，放弃播报：" + text)
                             mainHandler.post(ttsIdle)

@@ -34,20 +34,24 @@ object BackTapRuntime {
         private set
 
     fun acquire(ctx: Context, owner: String) {
+        var changed = false
         synchronized(lock) {
             ctxRef = ctx.applicationContext
             val added = owners.add(owner)
             ensureWatcher()
-            if (added) syncState()
+            if (added) changed = syncState()
         }
+        if (changed) StateSignal.notifyChanged()
     }
 
     fun release(ctx: Context, owner: String) {
+        var changed = false
         synchronized(lock) {
             ctxRef = ctx.applicationContext
             if (!owners.remove(owner)) return
-            syncState()
+            changed = syncState()
         }
+        if (changed) StateSignal.notifyChanged()
     }
 
     /** 设置页改动（开关/次数/灵敏度/熄屏策略/震动）后调用，立即生效。 */
@@ -69,10 +73,12 @@ object BackTapRuntime {
     }
 
     fun reload() {
+        var changed = false
         synchronized(lock) {
             watcher?.reload()
-            syncState()
+            changed = syncState()
         }
+        if (changed) StateSignal.notifyChanged()
     }
 
     fun statusText(ctx: Context): String = when {
@@ -94,15 +100,25 @@ object BackTapRuntime {
         )
     }
 
-    private fun syncState() {
-        val c = ctxRef ?: return
-        val w = watcher ?: return
+    /**
+     * 按当前配置与实际运行状态对齐传感器启停，返回「running 是否变了」。
+     *
+     * 2026-12-09 稳定性体检：返回值供调用方在**锁外**决定要不要
+     * StateSignal.notifyChanged()。不能在锁内直接通知 —— 界面刷新
+     * 可能反过来走 acquire/release，在这把锁上自锁。
+     */
+    private fun syncState(): Boolean {
+        val c = ctxRef ?: return false
+        val w = watcher ?: return false
         if (AppSettings.backTapOn(c) && owners.isNotEmpty()) {
             w.start()
         } else {
             w.stop()
         }
-        running = w.isRunning()
+        val nowRunning = w.isRunning()
+        if (nowRunning == running) return false
+        running = nowRunning
+        return true
     }
 
     private fun handleTrigger() {

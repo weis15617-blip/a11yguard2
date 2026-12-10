@@ -45,6 +45,21 @@
     -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!--
+        精确闹钟（2026-12-09 稳定性体检补声明）
+
+        缺这条声明时，Keepalive.scheduleCheck 里每次调用 setExactAndAllowWhileIdle
+        和 setAlarmClock 都会抛 SecurityException，而它被 GuardService.onStartCommand
+        调用、daemon 每 10 秒又拉一次 GuardService —— 实测 diag.log 300 行里
+        52 行都是这条异常，把真正的故障线索全冲掉了。
+
+        代码侧已改成「先 canScheduleExactAlarms() 查，没授权就只走 allowWhileIdle」，
+        所以即使用户不授予也不会再抛异常；授予后才会启用 exact + setAlarmClock 硬兜底。
+
+        targetSdk ≥ 33 时本权限默认拒绝，用户需在
+        系统设置 → 应用 → 特殊权限 → 闹钟和提醒 里手动打开。
+    -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- 语音控制需要麦克风 -->

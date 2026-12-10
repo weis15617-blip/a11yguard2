@@ -94,6 +94,9 @@ class RootProvider : ToggleProvider {
         )
     }.getOrNull().orEmpty()
 
+    /** 回读校验的轮询粒度（2026-12-09 稳定性体检抽出，**数值未动**）。 */
+    private val VERIFY_POLL_MS = 80L
+
     /** 轮询确认写入真的生效（系统异步应用，需要等一下）。 */
     private fun pollVerify(ctx: Context, target: String, want: Boolean, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -102,7 +105,8 @@ class RootProvider : ToggleProvider {
             val nowPresent = SecureList.split(cur).any { SvcRepo.normalize(it) == target }
             if (nowPresent == want) return true
             try {
-                Thread.sleep(80)
+                // 80ms：系统异步应用 settings 的典型粒度，再密就是空转。
+                Thread.sleep(VERIFY_POLL_MS)
             } catch (e: InterruptedException) {
                 return false
             }

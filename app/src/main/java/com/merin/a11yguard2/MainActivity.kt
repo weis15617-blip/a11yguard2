@@ -10,6 +10,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -377,20 +378,109 @@ class MainActivity : AppCompatActivity() {
     /** 上次整页重建时间，用于限流（避免 GPU 纹理堆积）。 */
     private var lastRebuildAt = 0L
 
-        private val stateWatcher = object : Runnable {
+    /**
+     * 兜底轮询间隔（2026-12-09 稳定性体检改）。
+     *
+     * 这里原来是 3000ms 全量轮询：每 3 秒读一遍 ENABLED_ACCESSIBILITY_SERVICES
+     * 比对指纹，变了就重画。用户原话「这些都是 3 秒」—— 根因之一就是它：
+     * 外部（系统设置、别的 App、ColorOS 自己）改了服务状态，界面最多要等
+     * 3 秒才知道。
+     *
+     * 现在主通道换成事件驱动（见 requestStateRefresh + 无障碍设置观察者），
+     * 变化进来 150ms 内就刷。这里的轮询只兜「事件没送到」的漏网情况，
+     * 所以放长到 15 秒 —— 轮询本身不贵（1 次 settings 读 + 3 个内存读），
+     * 但每次唤醒都占一次主线程消息，能少则少。
+     */
+    private val STATE_POLL_FALLBACK_MS = 15_000L
+
+    /** 事件驱动刷新的防抖：系统写设置常连发数条 onChange，合并成一次。 */
+    private val STATE_PUSH_DEBOUNCE_MS = 150L
+
+    /**
+     * 状态指纹变了就做最省的重画。
+     *
+     * 服务页走 fillServices() 局部刷新卡片，其它页才整页重建
+     * （用户反馈：切换/开关服务时整个屏幕闪，应像设置页一样局部刷）。
+     */
+    private fun applyStateSignature() {
+        if (!isResumed) return
+        val sig = stateSignature()
+        if (sig == lastStateSignature) return
+        lastStateSignature = sig
+        if (current == 1) fillServices()
+        else invalidateCurrentPage()
+    }
+
+    /** 事件触发的刷新实体。防抖后最多跑一次。 */
+    private val statePush = object : Runnable {
         override fun run() {
-            if (!isResumed) return
-            val sig = stateSignature()
-            if (sig != lastStateSignature) {
-                lastStateSignature = sig
-                // 服务页：局部刷新卡片状态，不整页重建
-                // （用户反馈：切换/开关服务时整个屏幕闪，应像设置页一样局部刷）
-                if (current == 1) fillServices()
-                else invalidateCurrentPage()
+            applyStateSignature()
+        }
+    }
+
+    /**
+     * 请求一次「尽快刷新」。
+     *
+     * 由无障碍设置观察者调用。系统一次写设置常连发数条 onChange，
+     * 所以先 removeCallbacks 再 postDelayed，合并成一次刷。
+     */
+    private fun requestStateRefresh() {
+        if (!isResumed) return
+        runCatching {
+            window.decorView.removeCallbacks(statePush)
+            window.decorView.postDelayed(statePush, STATE_PUSH_DEBOUNCE_MS)
+        }
+    }
+
+    /**
+     * 无障碍服务列表观察者（2026-12-09 稳定性体检加）。
+     *
+     * 为什么需要它：MainActivity 原来完全靠上面的 3 秒轮询发现「服务状态变了」，
+     * 事件通道打通后系统一改 ENABLED_ACCESSIBILITY_SERVICES 就立刻回调。
+     *
+     * Handler 必须显式给主线程 Looper：ContentObserver(handler = null) 会在
+     * 派发变化的 binder 线程上直接回调 onChange，那里碰 View 会崩。
+     */
+    private var a11ySettingObserver: ContentObserver? = null
+
+    private fun startStateObserver() {
+        // 进程内信号：本 App 自己改的状态（点按代理连接/断开、背面敲击启停）
+        // 立刻推过来，不用等轮询。回调可能在任意线程，所以统一转主线程。
+        StateSignal.setListener {
+            runOnUiThread { requestStateRefresh() }
+        }
+        if (a11ySettingObserver != null) return
+        val o = object : ContentObserver(
+            android.os.Handler(android.os.Looper.getMainLooper())
+        ) {
+            override fun onChange(selfChange: Boolean) {
+                requestStateRefresh()
             }
-            // 3000ms：原来是 1200ms，实测会频繁触发整页重建，
-            // 导致 GPU 纹理（EGL mtrack）堆积到 26 MB。
-            window.decorView.postDelayed(this, 3000)
+        }
+        a11ySettingObserver = o
+        runCatching {
+            contentResolver.registerContentObserver(
+                Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+                false,
+                o
+            )
+        }.onFailure {
+            a11ySettingObserver = null
+            Diag.log("ui", "无障碍设置观察者注册失败：" + it.javaClass.simpleName)
+        }
+    }
+
+    private fun stopStateObserver() {
+        StateSignal.clearListener()
+        val o = a11ySettingObserver ?: return
+        a11ySettingObserver = null
+        runCatching { contentResolver.unregisterContentObserver(o) }
+    }
+
+    private val stateWatcher = object : Runnable {
+        override fun run() {
+            applyStateSignature()
+            window.decorView.postDelayed(this, STATE_POLL_FALLBACK_MS)
         }
     }
 
@@ -555,12 +645,20 @@ class MainActivity : AppCompatActivity() {
             BackTapRuntime.acquire(this, BackTapRuntime.OWNER_TEST)
             bindBackTapTest()
         }
+        // 事件通道 + 兜底轮询一起挂上（2026-12-09 稳定性体检）。
+        // 观察者补上「外部改了无障碍设置」这条最关键的路径，
+        // 轮询只负责事件丢送时的兜底。
+        startStateObserver()
         window.decorView.removeCallbacks(stateWatcher)
-        window.decorView.postDelayed(stateWatcher, 3000)
+        window.decorView.postDelayed(stateWatcher, STATE_POLL_FALLBACK_MS)
     }
 
     override fun onPause() {
         isResumed = false
+        // 后台不监听：观察者和轮询都撤掉，回前台 onResume 重新挂。
+        // 顺带撤掉可能还排在队列里的防抖刷新，避免它醒来碰已暂停的界面。
+        stopStateObserver()
+        runCatching { window.decorView.removeCallbacks(statePush) }
         runCatching { window.decorView.removeCallbacks(stateWatcher) }
         BackTapRuntime.testListener = null
         BackTapRuntime.release(this, BackTapRuntime.OWNER_TEST)
@@ -3034,16 +3132,33 @@ class MainActivity : AppCompatActivity() {
                 show(3)
             }
         }))
-        ll.addView(cardWrap(selectorRow("检测频率", if (AppSettings.fastGuard(this)) "快速（5 秒一轮）" else "标准（事件驱动）") {
+        // 2026-12-09 稳定性体检：这一段原来是「标准（事件驱动，不轮询）」，与代码不符。
+        //
+        // GuardService.scheduleTick() 的真实逻辑是：
+        //   fast_guard = true                     → 每 5 秒跑一轮 evaluate
+        //   否则 repair_interval > 0（默认 0）    → 按「自动修复间隔」那一项跑
+        //   否则                                  → 不排期，只靠 settings 变化事件 + 闹钟
+        //
+        // 也就是说「标准」不是「不轮询」，而是「按上一项设的间隔轮询」。
+        // 用户看到「不轮询」会以为设了自动修复间隔也不生效，属于误导，改成如实描述。
+        ll.addView(cardWrap(selectorRow("检测频率", guardFrequencyLabel()) {
             pickOption(
                 "检测频率",
-                listOf("0" to "标准（事件驱动，不轮询）", "1" to "快速（5 秒一轮）"),
+                listOf(
+                    "0" to "标准（按上一项的「自动修复间隔」）",
+                    "1" to "快速（固定 5 秒一轮，最灵敏也最费电）"
+                ),
                 if (AppSettings.fastGuard(this)) "1" else "0"
             ) { v ->
                 prefs.edit().putBoolean("fast_guard", v == "1").apply()
                 show(3)
             }
         }))
+        ll.addView(hint(
+            "「标准」不等于不检测：它按上面「自动修复间隔」的设置走。" +
+                "那一项选「关闭」时才真正不轮询，此时只靠系统设置变化事件和自检闹钟兜底。" +
+                "\n\n「快速」固定 5 秒一轮，适合排障；日常用不着，会明显费电。"
+        ))
         val stats = MaterialSwitch(this).apply {
             text = "守护统计通知（保活通知里显示成功/失败次数）"
             textSize = 14f
@@ -3166,14 +3281,12 @@ class MainActivity : AppCompatActivity() {
         }
         ll.addView(cardWrap(updateSw))
 
-        // ══════════ 语音控制 ══════════
-        ll.addView(sectionTitle("语音控制"))
-
-        // ══ 语音识别（SpeechRecognizer，参照 TalkBack）══
-        //
-        // 这是独立于语音助手的方案：直接用 Android 官方 API 听关键词。
-        // 优势：不依赖小布/其他助手把文字显示在界面上。
-
+        // 2026-12-09：这里原来有一个「语音控制」章节标题，
+        // 但语音识别界面早在 3.4.0 重构时就删了，标题下面挂的是
+        // 「更新源 / 立即检查更新」—— 章节错位，用户看到的是一个空标题
+        // 加两张不相干的卡片。语音方案已确认不用（用户 2026-12-09：
+        // 「语音早不用了」），标题和残留注释直接删掉，
+        // 更新源这几行归到上面的「更新」章节里。
         ll.addView(cardWrap(selectorRow("更新源", updateSourceLabel()) {
             editUpdateSource()
         }))
@@ -3443,6 +3556,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     syncModeButtons()
                     refreshState()
+                    StateSignal.notifyChanged()
                     if (s != RouteLogic.ROOT_AVAILABLE) {
                         toast(
                             when (s) {
@@ -3458,6 +3572,8 @@ class MainActivity : AppCompatActivity() {
         }
         syncModeButtons()
         refreshState()
+        // 执行方式也是状态指纹的一项，改完立刻推（别等兜底轮询）
+        StateSignal.notifyChanged()
     }
 
     private fun syncModeButtons() {
@@ -4267,6 +4383,21 @@ class MainActivity : AppCompatActivity() {
         else -> "每 1 小时"
     }
 
+    /**
+     * 「检测频率」这一行显示的当前值。
+     *
+     * 必须与 GuardService.scheduleTick() 的实际分支一致，否则又是「界面说的和做的不一样」：
+     *   fast_guard=true                    → 5 秒一轮
+     *   否则 repair_interval>0             → 按那个间隔
+     *   否则                               → 不轮询（只靠事件 + 闹钟）
+     */
+    private fun guardFrequencyLabel(): String = when {
+        AppSettings.fastGuard(this) -> "快速（5 秒一轮）"
+        AppSettings.repairIntervalMs(this) > 0 ->
+            "标准（${repairLabel(AppSettings.repairIntervalMs(this))}一轮）"
+        else -> "标准（不轮询，仅事件+闹钟）"
+    }
+
     private fun requestShizuku() {
         Diag.log("shizuku", "request status=" + ToggleRouter.shizukuStatus(this) +
             " ping=" + runCatching { Shizuku.pingBinder() }.getOrDefault(false))
@@ -5049,6 +5180,11 @@ private fun openBatteryOptimization() {
     }
 
     override fun onDestroy() {
+        // 观察者/轮询必须在这里再撤一次：onPause 不一定每次都会走到，
+        // 漏撤的话 ContentObserver 会一直持有已销毁的 Activity。
+        stopStateObserver()
+        runCatching { window.decorView.removeCallbacks(stateWatcher) }
+        runCatching { window.decorView.removeCallbacks(statePush) }
         runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener) }
         SvcRepo.clearIconCache()
         super.onDestroy()

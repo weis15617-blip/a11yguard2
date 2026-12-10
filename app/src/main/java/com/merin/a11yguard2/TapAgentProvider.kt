@@ -7,6 +7,40 @@ import android.provider.Settings
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
+ * 点按链路里的固定等待时长。
+ *
+ * 2026-12-09 稳定性体检：原来这些数字直接写在调用处（600/300/200/250/400/100），
+ * 看代码时分不清「这个 250 是在等什么」，也就没法判断能不能改。
+ * 抽成名字后每个值对应一个明确的物理过程，**数值一个都没动**。
+ *
+ * ⚠ 这些不是可以随便调的超参，改小会出误判：
+ *   · 页面跳转类短了 → 拿不到 root，误报「未进入设置页」
+ *   · 轮询间隔短了   → 空转烧 CPU；长了 → 响应变慢
+ */
+private object TapTiming {
+    /** 点服务行 → 详情页渲染完成。ColorOS 实测要 400–600ms。 */
+    const val PAGE_SETTLE_MS = 600L
+
+    /** 连退两层时两下之间的间隔。太快第二下会落在同一页上。 */
+    const val BACK_STEP_MS = 300L
+
+    /** 点完权限弹窗的确认按钮后，等弹窗真正消失。 */
+    const val DIALOG_DISMISS_MS = 400L
+
+    /** 等「系统设置」页面 root 就绪的轮询粒度（waitRoot）。 */
+    const val ROOT_POLL_MS = 200L
+
+    /** 等权限弹窗出现的轮询粒度（confirmDialog 最多 10 轮）。 */
+    const val DIALOG_POLL_MS = 250L
+
+    /** 回读校验的轮询粒度（pollVerify）。 */
+    const val VERIFY_POLL_MS = 250L
+
+    /** 等 onServiceConnected 的轮询粒度（isBound，总预算 1.5s）。 */
+    const val BIND_POLL_MS = 100L
+}
+
+/**
  * 默认执行层：只依赖无障碍授权，不需要 Shizuku / ADB / root。
  * 打开系统无障碍设置 → 点目标服务行 → 点开关 → （首次启用时点“允许”）→ 回读校验。
  * 任何一步失败都返回失败，由 UI 提示手动操作，绝不假装成功。
@@ -41,7 +75,7 @@ class TapAgentProvider : ToggleProvider {
         if (!clickNode(row)) {
             return ToggleResult(route, comp, true, false, false, "服务行不可点击")
         }
-        SystemClock.sleep(600)
+        SystemClock.sleep(TapTiming.PAGE_SETTLE_MS)
 
         val page = waitRoot(svc, 2000)
             ?: return ToggleResult(route, comp, true, false, false, "未进入服务详情页")
@@ -54,7 +88,7 @@ class TapAgentProvider : ToggleProvider {
         if (!clickNode(sw)) {
             return ToggleResult(route, comp, true, false, false, "开关点击失败")
         }
-        SystemClock.sleep(600)
+        SystemClock.sleep(TapTiming.PAGE_SETTLE_MS)
         if (want) confirmDialog(svc)
         val ok = pollVerify(ctx, comp, want, 3000)
         Diag.log("tap", "done verify=$ok")
@@ -69,7 +103,7 @@ class TapAgentProvider : ToggleProvider {
             Diag.log("tap", "auto-back=$back")
             // 再退一次：有些机型设置页是两层（列表 + 详情），要退两下
             if (back) {
-                SystemClock.sleep(300)
+                SystemClock.sleep(TapTiming.BACK_STEP_MS)
                 runCatching {
                     svc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
                 }
@@ -88,7 +122,7 @@ class TapAgentProvider : ToggleProvider {
             if (r != null && pkg.contains("settings")) {
                 return r
             }
-            SystemClock.sleep(200)
+            SystemClock.sleep(TapTiming.ROOT_POLL_MS)
         }
         return runCatching { svc.rootInActiveWindow }.getOrNull()
     }
@@ -190,7 +224,7 @@ class TapAgentProvider : ToggleProvider {
         repeat(10) {
             val r = runCatching { svc.rootInActiveWindow }.getOrNull()
             if (r == null) {
-                SystemClock.sleep(250)
+                SystemClock.sleep(TapTiming.DIALOG_POLL_MS)
                 return@repeat
             }
 
@@ -210,11 +244,11 @@ class TapAgentProvider : ToggleProvider {
             if (target != null) {
                 if (clickNodeSmart(svc, target)) {
                     Diag.log("tap", "confirmed permission dialog（文案=${target.text}）")
-                    SystemClock.sleep(400)
+                    SystemClock.sleep(TapTiming.DIALOG_DISMISS_MS)
                     return
                 }
             }
-            SystemClock.sleep(250)
+            SystemClock.sleep(TapTiming.DIALOG_POLL_MS)
         }
         Diag.log("tap", "permission dialog 未出现或未能确认")
     }
@@ -311,7 +345,7 @@ fun pollVerify(ctx: Context, comp: String, want: Boolean, timeoutMs: Long): Bool
             // 开启：还要等到服务实例真的连上，否则设置写了也白写
             if (isBound(comp)) return true
         }
-        android.os.SystemClock.sleep(250)
+        android.os.SystemClock.sleep(TapTiming.VERIFY_POLL_MS)
     }
     val listed = SvcRepo.isEnabled(ctx, comp)
     if (listed != want) return false
@@ -339,7 +373,7 @@ fun isBound(comp: String): Boolean {
     // 启动宽限：最多等 1.5s 让 onServiceConnected 回调到达
     val end = android.os.SystemClock.uptimeMillis() + 1_500L
     while (android.os.SystemClock.uptimeMillis() < end) {
-        android.os.SystemClock.sleep(100)
+        android.os.SystemClock.sleep(TapTiming.BIND_POLL_MS)
         if (probe() != null) return true
     }
     return probe() != null

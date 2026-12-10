@@ -4,6 +4,19 @@ import android.content.Context
 
 object ToggleRouter {
 
+    /**
+     * 切换链路里的固定等待（2026-12-09 稳定性体检抽出，**数值一个都没动**）。
+     *
+     * 这两个值都由 ColorOS 的行为定死，不是随手写的：
+     * 改小 = 新绑定落进还没死透的老进程（功能粘手），
+     * 或弹窗还没画出来就去点（点空、弹窗自己消失反而把开关关回去）。
+     */
+    /** killIfStale 杀掉进程后，等系统回收完再开。 */
+    private const val COLD_START_SETTLE_MS = 400L
+
+    /** 写完无障碍设置后，等系统把「检测到…启动无障碍服务」弹窗画出来。 */
+    private const val CONFIRM_DIALOG_DELAY_MS = 600L
+
     fun mode(ctx: Context): String =
         SvcRepo.prefs(ctx).getString("toggle_mode", RouteLogic.MODE_AUTO) ?: RouteLogic.MODE_AUTO
 
@@ -106,7 +119,7 @@ object ToggleRouter {
         if (want && ReaderGate.killIfStale(ctx, comp)) {
             // 杀进程是异步的，等系统回收完再开，
             // 否则新绑定可能又进了还没死透的老进程
-            android.os.SystemClock.sleep(400L)
+            android.os.SystemClock.sleep(COLD_START_SETTLE_MS)
             SvcRepo.invalidateAll()
         }
 
@@ -215,7 +228,7 @@ object ToggleRouter {
         if (!want) return
         Thread {
             // 等系统把弹窗显示出来
-            android.os.SystemClock.sleep(600)
+            android.os.SystemClock.sleep(CONFIRM_DIALOG_DELAY_MS)
             runCatching { TapAgentService.instance?.dismissA11yConfirm() }
                 .onFailure { Diag.log("guard", "auto-confirm 失败: ${it.message}") }
         }.start()

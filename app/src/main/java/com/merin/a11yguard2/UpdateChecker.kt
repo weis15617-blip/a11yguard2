@@ -45,6 +45,15 @@ import java.net.URL
  */
 object UpdateChecker {
 
+    /**
+     * 同一更新源第 2 次尝试前的退避基数
+     * （2026-12-09 稳定性体检抽出，**数值未动**）。
+     *
+     * fetchJson 共试 2 次，第 2 次前等 `RETRY_BACKOFF_MS * i` = 400ms。
+     * 更新检查本来就是用户手动触发、不着急，退避一下比立刻重打更省事。
+     */
+    private const val RETRY_BACKOFF_MS = 400L
+
     /** 检查结果。 */
     data class Info(
         val versionCode: Int,
@@ -168,7 +177,7 @@ object UpdateChecker {
                 if (i < attempts) {
                     // 递增退避：0.6s / 1.2s
                     try {
-                        Thread.sleep(400L * i)
+                        Thread.sleep(RETRY_BACKOFF_MS * i)
                     } catch (_: InterruptedException) {
                         break
                     }

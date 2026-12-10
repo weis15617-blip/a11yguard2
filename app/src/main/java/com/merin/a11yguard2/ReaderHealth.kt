@@ -143,6 +143,9 @@ object ReaderHealth {
         }
     }
 
+    /** healIfStuck 之后等系统重新解析无障碍服务的时间（2026-12-09 抽出，**数值未动**）。 */
+    private const val HEAL_SETTLE_MS = 1_500L
+
     /**
      * 修复一个不健康的读屏。
      *
@@ -155,8 +158,12 @@ object ReaderHealth {
             State.STALE -> {
                 Diag.log("readerhealth", "修复 STALE：" + comp)
                 StuckServiceRepair.healIfStuck(ctx)
-                // 等一会儿再确认
-                SystemClock.sleep(1500)
+                // 等一会儿再确认。
+                //
+                // 1500ms 不是随手定的：healIfStuck 内部是「清空 settings →
+                // 按住 CLEAR_HOLD_MS → 写回」，系统重新解析无障碍服务本身
+                // 就要一秒多，短了必然读到「仍未绑定」而误报修复失败。
+                SystemClock.sleep(HEAL_SETTLE_MS)
                 StuckServiceRepair.isBoundNow(ctx, comp)
             }
             State.DAMAGED -> {

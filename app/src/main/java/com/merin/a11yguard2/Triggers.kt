@@ -9,6 +9,16 @@ import android.os.Vibrator
 object Triggers {
 
     /**
+     * 开启读屏失败后，重试前等多久
+     * （2026-12-09 稳定性体检抽出，**数值未动**）。
+     *
+     * 冷启动读屏进程要 1-2 秒；ToggleRouter 的 ok 依赖写完立即验证绑定，
+     * 所以第一次「失败」经常是假失败——等 2 秒再试基本就过了。
+     * 本文件里 `Thread.sleep` 只出现在这一处。
+     */
+    private const val OPEN_RETRY_DELAY_MS = 2_000L
+
+    /**
      * 触觉反馈（默认按「音量键/通用」类别判断开关）。
      *
      * 三个提前返回：
@@ -391,7 +401,7 @@ object Triggers {
                     source,
                     "rotate 第 1 次开启失败（" + openRes.logLine() + "），2 秒后重试"
                 )
-                runCatching { Thread.sleep(2_000L) }
+                runCatching { Thread.sleep(OPEN_RETRY_DELAY_MS) }
                 SvcRepo.invalidateAll()
 
                 // 重试前先确认：是不是其实已经开了？

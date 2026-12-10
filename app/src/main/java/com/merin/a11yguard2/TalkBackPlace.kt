@@ -18,6 +18,19 @@ import android.provider.Settings
  * 伪造 TalkBack 版本号 / 它自己的 SharedPreferences、伪造读屏播报本身。
  */
 object TalkBackPlace {
+    /**
+     * 等系统消化组件/设置变更的轮询粒度（2026-12-09 稳定性体检抽出，**数值未动**）。
+     *
+     * · COMPONENT_POLL_MS：setComponentEnabledSetting 只是提交请求，
+     *   PackageManager 侧解析要一点时间；紧接着读会读到旧值，
+     *   进而把刚开的占位判成失败、再禁用它，表现为「打开一会儿自己关了」。
+     * · SETTINGS_POLL_MS：Shizuku 通道是「起 shell 去 settings put」，
+     *   命令 exit=0 只代表发出去了，系统落库并重新解析无障碍服务实测超过 3 秒，
+     *   所以总预算给到 8 秒，期间每 200ms 重读。
+     */
+    private const val COMPONENT_POLL_MS = 80L
+    private const val SETTINGS_POLL_MS = 200L
+
     const val PREF = "tb_placeholder"
     const val SHELL_COMP =
         "com.merin.a11yguard2/com.google.android.marvin.talkback.TalkBackService"
@@ -217,7 +230,7 @@ object TalkBackPlace {
                 else -> want
             }
             if (ready) return
-            android.os.SystemClock.sleep(80)
+            android.os.SystemClock.sleep(COMPONENT_POLL_MS)
         }
     }
 
@@ -242,7 +255,7 @@ object TalkBackPlace {
         val end = android.os.SystemClock.uptimeMillis() + 8_000L
         while (android.os.SystemClock.uptimeMillis() < end) {
             if (verify(raw(ctx), on, installed)) return true
-            android.os.SystemClock.sleep(200)
+            android.os.SystemClock.sleep(SETTINGS_POLL_MS)
         }
         return verify(raw(ctx), on, installed)
     }

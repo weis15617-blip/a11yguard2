@@ -4,6 +4,23 @@ import android.content.Context
 import android.os.SystemClock
 
 /**
+ * 读屏冷启动 / 互斥关闭链路里的固定等待。
+ *
+ * 2026-12-09 稳定性体检：三个裸数字抽成名字。**数值一个都没动**。
+ * 这三个值都跟「ColorOS 需要多久才真正释放进程」绑定，改小会误判成「没杀掉」。
+ */
+private object GateTiming {
+    /** force-stop 之后探测进程是否死透的轮询粒度（最多 10 轮 = 1.5 秒）。 */
+    const val KILL_POLL_MS = 150L
+
+    /** 软杀（killBackgroundProcesses）之后留给系统回收的时间。 */
+    const val SOFT_KILL_SETTLE_MS = 200L
+
+    /** 关掉一个读屏后，等系统把 settings 落库、再看下一轮。 */
+    const val CLOSE_SETTLE_MS = 600L
+}
+
+/**
  * 读屏唯一性闸门 —— 全局不变式：任何时刻最多一个读屏（主服务）在跑。
  *
  * ══════════════════════════════════════════════════════════════════
@@ -120,7 +137,7 @@ object ReaderGate {
         if (ShizukuKeepalive.ready(ctx)) {
             runCatching { ShizukuProvider.execShell("am force-stop $pkg") }
             for (i in 1..10) {
-                SystemClock.sleep(150L)
+                SystemClock.sleep(GateTiming.KILL_POLL_MS)
                 // 查不到进程 = 死透。注意 pkgAlive 失败(false) 有歧义：
                 // 可能是「真没进程」也可能是「execShell 挂了」，
                 // 但 am force-stop 之后为 false，按死透处理是可接受的。
@@ -149,7 +166,7 @@ object ReaderGate {
             ctx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
         }.getOrNull()
         runCatching { am?.killBackgroundProcesses(pkg) }
-        SystemClock.sleep(200L)
+        SystemClock.sleep(GateTiming.SOFT_KILL_SETTLE_MS)
         Diag.log(
             "gate",
             "hardKill $pkg：无 Shizuku 授权（软杀在 ColorOS 上杀不动读屏），" +
@@ -217,7 +234,7 @@ object ReaderGate {
             }
 
             // 等系统落库再复查
-            SystemClock.sleep(600L)
+            SystemClock.sleep(GateTiming.CLOSE_SETTLE_MS)
         }
     }
 

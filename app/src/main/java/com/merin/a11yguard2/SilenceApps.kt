@@ -55,6 +55,15 @@ object SilenceApps {
     private const val ENTER_CONFIRM_MS = 1_500L
 
     /**
+     * 恢复读屏失败后，下一轮重试前等多久
+     * （2026-12-09 稳定性体检抽出，**数值未动**）。
+     *
+     * 恢复失败 = 用户失声，所以 doRestore 最多跑 3 轮；每轮之间留 1.2 秒
+     * 让系统把上一轮的 settings 写完、把读屏进程拉起来，否则连轮重试全是假失败。
+     */
+    private const val RESTORE_RETRY_GAP_MS = 1_200L
+
+    /**
      * 记录「进入静默应用前」的读屏列表（可能有多个，含伴生服务）。
      *
      * 存 SharedPreferences 而非内存：进程可能被 o-kill，
@@ -323,7 +332,7 @@ object SilenceApps {
                         allOk = true
                         break
                     }
-                    runCatching { Thread.sleep(1_200L) }
+                    runCatching { Thread.sleep(RESTORE_RETRY_GAP_MS) }
                 }
 
                 if (allOk) {

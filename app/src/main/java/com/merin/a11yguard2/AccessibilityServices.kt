@@ -10,6 +10,36 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 
+/**
+ * 无障碍服务里几处「等界面稳定」的固定时长。
+ *
+ * 2026-12-09 稳定性体检：这些数字原来散在 7 个调用点上（400/250/600/400/
+ * 500/350/320），单看「sleep(350)」根本判断不了它在等什么、能不能改。
+ * 抽成名字后每行都能自解释，**数值一个都没动**。
+ */
+private object A11yTiming {
+    /** 点完权限弹窗的确认按钮 → 等弹窗真正消失、焦点归还。 */
+    const val DIALOG_DISMISS_MS = 400L
+
+    /** 等权限弹窗出现的轮询粒度（dismissA11yConfirm 最多 10 轮）。 */
+    const val DIALOG_POLL_MS = 250L
+
+    /** 点中「设置」里的某个条目 → 等新页面渲染完成。 */
+    const val SETTINGS_ITEM_SETTLE_MS = 600L
+
+    /** 等设置条目出现的轮询粒度（总量由 10 轮 × 此值决定）。 */
+    const val SETTINGS_ITEM_POLL_MS = 400L
+
+    /** 事件线程里 dismissA11yConfirm 之后，等系统消化完再解除「正在处理」标志。 */
+    const val DISMISS_SETTLE_MS = 500L
+
+    /** 滚动一屏后等新内容渲染出来，再读节点。 */
+    const val SCROLL_SETTLE_MS = 350L
+
+    /** tapByText 第二轮回滚后重试前的等待（比常态略短，因为已有首轮铺垫）。 */
+    const val SCROLL_RETRY_MS = 320L
+}
+
 object Keepalive {
     const val CHANNEL = "guard_keepalive"
     const val NOTIFY_ID = 1001
@@ -123,6 +153,26 @@ object Keepalive {
      *
      * 代价：闹钟可能被重复排（覆盖同一 PendingIntent，无副作用）。
      */
+    /**
+     * 是否被允许排精确闹钟。
+     *
+     * Android 12(S, API 31) 起，setExact / setExactAndAllowWhileIdle / setAlarmClock
+     * 都必须持有 SCHEDULE_EXACT_ALARM（或 USE_EXACT_ALARM），否则抛 SecurityException。
+     * targetSdk ≥ 33 时该权限默认是「拒绝」，用户要在
+     * 设置 → 应用 → 特殊权限 → 闹钟和提醒 里手动授予。
+     *
+     * 2026-12-09 稳定性体检：
+     *   · 12 以下没有这个权限概念，永远允许 → 直接 true
+     *   · 12 及以上查 canScheduleExactAlarms()，它只读不抛
+     *
+     * 调用方必须在拿到 false 时完全不碰精确闹钟接口 —— 不要「先试再 catch」，
+     * 那样每次调用都会产出一条 SecurityException（实测 300 行日志里 52 行是它）。
+     */
+    private fun canScheduleExact(am: android.app.AlarmManager): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return runCatching { am.canScheduleExactAlarms() }.getOrDefault(false)
+    }
+
     fun scheduleCheck(ctx: Context) {
         runCatching {
             val prefs = SvcRepo.prefs(ctx)
@@ -133,11 +183,20 @@ object Keepalive {
 
             // 精确闹钟需要 SCHEDULE_EXACT_ALARM；没有授权就退回 allowWhileIdle。
             //
-            // 注意 setExactAndAllowWhileIdle 在 Android 12+ 若无权限会抛
-            // SecurityException —— 原来用 isSuccess 判断是对的，保留。
-            val exact = runCatching {
-                am.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pi)
-            }.isSuccess
+            // 2026-12-09 稳定性体检：
+            // 原写法是「先试着排、失败就当没有」，每次调用都抛一次 SecurityException。
+            // 而本方法被 GuardService.onStartCommand 调用，daemon 每 10 秒一次的
+            // startForegroundService 就会让它每 10 秒抛一轮；实测 diag.log 300 行里
+            // 52 行是这条异常（占 17%），真正有用的线索全被冲掉了。
+            // 现在先查授权，没有就完全不碰精确闹钟接口。
+            val canExactAlarm = canScheduleExact(am)
+            val exact = if (canExactAlarm) {
+                runCatching {
+                    am.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pi)
+                }.isSuccess
+            } else {
+                false
+            }
             if (!exact) {
                 am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pi)
             }
@@ -156,19 +215,25 @@ object Keepalive {
             // 我第一次把 operation 传成了 showIntent，会导致「点图标时启动服务」，
             // 行为错乱。现在 showIntent 传 null（点击图标无动作，合理），
             // operation 才是 our 服务意图。
-            val hardPi = pending(ctx, HARD_REQ, EXTRA_CHECK, true)
-            runCatching {
-                @Suppress("DEPRECATION")
-                am.setAlarmClock(
-                    android.app.AlarmManager.AlarmClockInfo(
-                        System.currentTimeMillis() + CHECK_INTERVAL_MS * 4,
-                        null      // showIntent：点图标不跳任何界面
-                    ),
-                    hardPi       // operation：到点拉起服务
-                )
-                Diag.log("alarm", "硬兜底闹钟已排：${CHECK_INTERVAL_MS * 4 / 60000}min后（不会被Doze延迟）")
-            }.onFailure {
-                Diag.log("alarm", "setAlarmClock 不可用：${it.javaClass.simpleName}")
+            // setAlarmClock 同样属于精确闹钟，无授权时也会抛 SecurityException。
+            // 没有授权就整段跳过，别去碰它（原因见上面 canExactAlarm 的注释）。
+            if (canExactAlarm) {
+                val hardPi = pending(ctx, HARD_REQ, EXTRA_CHECK, true)
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    am.setAlarmClock(
+                        android.app.AlarmManager.AlarmClockInfo(
+                            System.currentTimeMillis() + CHECK_INTERVAL_MS * 4,
+                            null      // showIntent：点图标不跳任何界面
+                        ),
+                        hardPi       // operation：到点拉起服务
+                    )
+                    Diag.log("alarm", "硬兜底闹钟已排：${CHECK_INTERVAL_MS * 4 / 60000}min后（不会被Doze延迟）")
+                }.onFailure {
+                    // 到这里仍是异常说明是别的原因（部分 ROM 即使有权限也拒绝），
+                    // 保留一条，但不要每次调用都写。
+                    Diag.log("alarm", "setAlarmClock 失败：${it.javaClass.simpleName}")
+                }
             }
 
             // ══ 广播备用通道（架构双保险）══
@@ -202,10 +267,23 @@ object Keepalive {
             val armedFor = prefs.getLong("check_armed_at", 0L)
             val wasLost = armedFor <= now
             prefs.edit().putLong("check_armed_at", target).apply()
+            // 精确闹钟授权状态只在变化时记一条，避免占满日志。
+            val grantedNow = canExactAlarm
+            if (grantedNow != prefs.getBoolean("exact_alarm_granted", false)) {
+                prefs.edit().putBoolean("exact_alarm_granted", grantedNow).apply()
+                Diag.log(
+                    "alarm",
+                    if (grantedNow) "精确闹钟授权已获得 → 启用 exact + setAlarmClock 硬兜底"
+                    else "精确闹钟未授权（SCHEDULE_EXACT_ALARM）→ 退回 allowWhileIdle 通道"
+                )
+            }
+            if (!wasLost) {
+                // 覆盖排期是每 10 秒一次的常规操作，没有信息量；只在补排时记。
+                return@runCatching
+            }
             Diag.log(
                 "alarm",
-                "自检已排：${CHECK_INTERVAL_MS / 60000}min后 exact=$exact" +
-                    (if (wasLost) "（上一个闹钟已丢失，本次为补排）" else "（覆盖）")
+                "自检已排：${CHECK_INTERVAL_MS / 60000}min后 exact=$exact（上一个闹钟已丢失，本次为补排）"
             )
         }
     }
@@ -627,6 +705,9 @@ class TapAgentService : AccessibilityService() {
         super.onServiceConnected()
         Diag.init(this)
         instance = this
+        // 状态指纹里有「点按代理在不在」这一项，连上就立刻通知界面，
+        // 否则要等兜底轮询（用户原话「这些全的都是 3 秒」）。
+        StateSignal.notifyChanged()
         Diag.log("tapagent", "connected")
         SvcRepo.prefs(this).edit()
             .putBoolean("tap_ever_on", true)
@@ -1002,12 +1083,12 @@ class TapAgentService : AccessibilityService() {
 
                 if (clickNodeSmart(target)) {
                     Diag.log("guard", "✓ 自动确认权限弹窗 ok=${target.text} pkg=$pkg")
-                    android.os.SystemClock.sleep(400)
+                    android.os.SystemClock.sleep(A11yTiming.DIALOG_DISMISS_MS)
                     return
                 }
             }
 
-            android.os.SystemClock.sleep(250)
+            android.os.SystemClock.sleep(A11yTiming.DIALOG_POLL_MS)
         }
         Diag.log("guard", "未找到权限弹窗（多数情况本来就不弹）")
     }
@@ -1134,12 +1215,12 @@ class TapAgentService : AccessibilityService() {
                     }
                     if (node != null && clickNodeSmart(node)) {
                         Diag.log("grant", "✓ 点击设置项「${node.text}」")
-                        android.os.SystemClock.sleep(600)
+                        android.os.SystemClock.sleep(A11yTiming.SETTINGS_ITEM_SETTLE_MS)
                         return true
                     }
                 }
             }
-            android.os.SystemClock.sleep(400)
+            android.os.SystemClock.sleep(A11yTiming.SETTINGS_ITEM_POLL_MS)
         }
         Diag.log("grant", "未找到设置项 ${texts.joinToString("/")}")
         return false
@@ -1363,7 +1444,7 @@ class TapAgentService : AccessibilityService() {
                 // 放到事件线程处理，不阻塞主线程
                 eventHandler?.post {
                     runCatching { dismissA11yConfirm() }
-                    android.os.SystemClock.sleep(500)
+                    android.os.SystemClock.sleep(A11yTiming.DISMISS_SETTLE_MS)
                     dismissingPopup = false
                 }
             }
@@ -1572,6 +1653,8 @@ class TapAgentService : AccessibilityService() {
     private fun release() {
         destroyPollThread()
         instance = null
+        // 断开也要立刻通知（否则界面还会显示「已连接」直到下一次轮询）
+        StateSignal.notifyChanged()
         resetGestureCounters()
         BackTapRuntime.release(this, BackTapRuntime.OWNER_TAPAGENT)
         screenReceiver?.let { runCatching { unregisterReceiver(it) } }
@@ -1695,7 +1778,7 @@ class GuardA11yService : AccessibilityService() {
                 Diag.log("vaction", "滚动收集：滚不动了，共 $screens 屏")
                 break
             }
-            android.os.SystemClock.sleep(350)
+            android.os.SystemClock.sleep(A11yTiming.SCROLL_SETTLE_MS)
         }
 
         Diag.log("vaction", "滚动收集完成：$screens 屏，${sb.length} 字")
@@ -2107,7 +2190,7 @@ class GuardA11yService : AccessibilityService() {
                     Diag.log("vaction", "tapByText 滚不动，放弃滚动查找")
                     break
                 }
-                android.os.SystemClock.sleep(320)
+                android.os.SystemClock.sleep(A11yTiming.SCROLL_RETRY_MS)
                 Diag.log("vaction", "tapByText 滚动后重试")
             }
 

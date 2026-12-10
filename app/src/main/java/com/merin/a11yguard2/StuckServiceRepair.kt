@@ -68,6 +68,17 @@ object StuckServiceRepair {
     private const val REBIND_COOLDOWN_MS = 10 * 60 * 1000L
 
     /**
+     * 重绑后等系统把服务真正绑起来、再回读结果的时间
+     * （2026-12-09 稳定性体检抽出，**数值未动**）。
+     *
+     * 2 秒不是随手写的：写回 settings 之后系统要重新解析无障碍列表、
+     * 拉起读屏进程、等 AccessibilityService.onServiceConnected 回调，
+     * 冷启动实测 1-2 秒。短了会把「刚绑上」误记成「没绑上」，
+     * 于是日志里永远显示新增 0 个。
+     */
+    private const val REBIND_VERIFY_DELAY_MS = 2_000L
+
+    /**
      * 加锁服务的重绑冷却（只防抖，不做节流）。
      *
      * 用户反馈：「加了锁以后崩溃以后保护的时间有点长，拉活速度慢」
@@ -253,7 +264,7 @@ object StuckServiceRepair {
         // 后台确认结果
         Thread {
             runCatching {
-                Thread.sleep(2000)
+                Thread.sleep(REBIND_VERIFY_DELAY_MS)
                 val after = boundComponents(ctx)
                 val gained = after - before
                 Diag.log(
