@@ -318,6 +318,16 @@ class GuardService : Service() {
                 handler.postDelayed(stuckProbe, STUCK_PROBE_DELAY_MS)
                 assess()
             }
+
+            // ⚠️ 必须同时重写双参数版本（2026-12-10 实测踩坑）：
+            // ContentObserver 有两个 onChange 重载，框架派发时调的是
+            // onChange(selfChange, uri)，其默认实现是空的、**不会**转发到单参数版。
+            // 原来只重写了单参数版本，导致这里的 onChange 从未执行过 ——
+            // 「settings 变化 → 3 秒后查卡死」这条事件通道一直是死的，
+            // 只有开 App 或 daemon 轮询时才会走 assess。
+            override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
+                onChange(selfChange)
+            }
         }
         observer = o
         runCatching {

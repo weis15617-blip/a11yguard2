@@ -407,6 +407,14 @@ class MainActivity : AppCompatActivity() {
         val sig = stateSignature()
         if (sig == lastStateSignature) return
         lastStateSignature = sig
+        // ⚠️ 必须先作废 SvcRepo 缓存（2026-12-10 实测踩坑）。
+        //
+        // 指纹变了说明 enabled_accessibility_services 真的改了，但
+        // SvcRepo.all() 有 30 秒缓存，里面每一行的 enabled 字段是扫描那一刻的旧值。
+        // 不作废就重画，卡片和「已开启 N」会照样显示旧数字 ——
+        // 表现为「事件明明触发了、界面也闪了一下，但数字没变」。
+        // 原来只有 ToggleRouter 自己写设置时才会 invalidate，外部改动这条路没有。
+        SvcRepo.invalidateAll()
         if (current == 1) fillServices()
         else invalidateCurrentPage()
     }
@@ -453,7 +461,20 @@ class MainActivity : AppCompatActivity() {
         val o = object : ContentObserver(
             android.os.Handler(android.os.Looper.getMainLooper())
         ) {
+            // ⚠️ 必须重写**双参数**版本。
+            //
+            // ContentObserver 有两个重载：
+            //   onChange(selfChange: Boolean)                        ← 默认实现是调下面那个
+            //   onChange(selfChange: Boolean, uri: Uri?)             ← 默认实现是空
+            // 框架派发变化时调的是**双参数**那个，所以只重写单参数版本
+            // 永远不会被调用（踩过一次：观察者注册成功、settings 也确实变了，
+            // 但界面纹丝不动，最后只能靠 15 秒兜底轮询）。
+            // 两个都写，兼容不同 ROM 的派发路径。
             override fun onChange(selfChange: Boolean) {
+                requestStateRefresh()
+            }
+
+            override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
                 requestStateRefresh()
             }
         }
